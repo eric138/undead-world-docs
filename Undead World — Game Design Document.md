@@ -1,0 +1,443 @@
+# Game Design Document — *Undead World*
+
+**Version:** 0.9
+**Genre:** Text-based MMORPG (browser, PVE/PVP hybrid, progression-driven)
+**Inspiration:** SimpleMMO
+**Tech Stack:** JavaScript — Node.js + Express backend, React frontend
+**Status:** Pre-production (M1 in progress)
+
+## Repositories & Infrastructure
+
+- **Client (frontend):** https://github.com/eric138/undead-world-client
+- **Server (backend/API):** https://github.com/eric138/undead-world-api
+- **Supporting docs:** https://github.com/eric138/undead-world-docs *(this file)*
+- **Database (Neon Postgres, dev):** https://console.neon.tech/app/org-broad-river-11770585/projects
+- **Dev environment:** Termux (Android) — Node 26, ESM everywhere
+
+---
+
+## 1. Vision Statement
+
+A text-driven zombie apocalypse MMORPG where players survive, fight, loot, and level their way through a hostile world — one choice, one event, one battle at a time. Simple to play in short sessions, deep enough to chase for months. Think SimpleMMO, but you're fighting the walking dead instead of swinging swords at goblins.
+
+**Core pillars:**
+
+1. **Low-friction play** — playable one-handed, in a browser tab, in 5-minute bursts.
+2. **Text as atmosphere** — rich flavor text, random events, and narrative tension instead of graphics.
+3. **Persistent progression** — levels, gear tiers, achievements, leaderboards.
+4. **Social survival** — factions/guilds, trading, PvP, cooperative world events.
+
+---
+
+## 2. Core Gameplay Loop
+
+The heartbeat of the game is the **event loop**, modeled on SimpleMMO's "travel" mechanic:
+
+1. Player clicks **SCAVENGE** (or similar action button).
+2. Server rolls a random event based on zone danger level and player state:
+   - **Combat encounter** — zombie attack → turn-based battle screen
+   - **Loot discovery** — item found (gear, consumables, currency, junk)
+   - **Environment event** — flavor text, small stat/faction XP, minor hazard
+   - **Rare event** — elite zombie, cache, trader, quest hook
+3. Player resolves the event (fight, flee, equip, ignore).
+4. Cooldown prevents infinite spam (stamina/energy system).
+5. Repeat. Loot → gear up → push deeper into harder zones → repeat.
+
+**Secondary loops:**
+
+- **Session loop:** spend energy scavenging → craft/repair → check market → log off.
+- **Weekly loop:** guild objectives, world events, leaderboard resets, arena season.
+- **Long-term loop:** prestige/rebirth system, endgame zones, mastery achievements.
+
+---
+
+## 3. Setting & World
+
+**Premise:** Some time ago, a lab experiment went horribly wrong causing the dead to walk the earth. Society collapsed, survivors holed up in fortified camps around the nation, while the infected roam everywhere in between. You're one of the "lucky" ones — a survivor in a Wilderness Camp, scraping by one scavenging run at a time.
+
+**Player start:** Players begin at **Wilderness Camp** with nothing. First 30 minutes: tutorial scavenging in the safe outskirts, first zombie kill, first gear drop, first level.
+
+*Implementation note:* the `users` table currently stores `zone` as a string (start value: `'wilderness camp'`). Numeric `zone_tier` gating may still be layered on later (see §9.4) — naming pass pending (§12).
+
+- **Zone unlock:** gated by player level and/or a clearance quest.
+- **Travel:** choosing a deeper zone raises loot quality and enemy difficulty.
+- **Atmosphere:** each zone gets a flavor-text pool written to reinforce dread and scarcity.
+
+---
+
+## 3.5 Zones System (v1)
+
+Zones are *places* with personalities, not just a difficulty ladder. Each zone is a data record that parameterizes the event roller (§2) and gates available actions.
+
+### Zone data model
+
+| Attribute | Type | Notes |
+|---|---|---|
+| `name` | string | e.g. "Wilderness Camp" |
+| `type` | enum | dictates available actions (see capability gating) |
+| `combat_chance` | int % | zombies, bandits |
+| `player_chance` | int % | wave, trade, message |
+| `salvage_chance` | int % | broken-down car, discarded laptop → typed salvage |
+| `text_loot_chance` | int % | flavor text or a random-ish item |
+
+Constraint: the four chances sum ≤ 100. The remainder is the "quiet step" (nothing happens).
+
+### Resolution model — weighted single roll
+
+On each SCAVENGE/action, the four chances act as weights; the roller picks **exactly one** outcome (or "nothing happens" for the remainder). Tuning any zone is a data change, zero code. Enemy difficulty within a combat encounter scales off the zone's tier/level data (kept separate from these chances).
+
+### Encounter types
+
+- **Combat** — zombies or bandits → §5 battle flow.
+- **Player encounter** — real online players in the same zone only. Enablers: wave, trade, message. **Fallback: if no players are present in the zone, the roll falls back to the text/loot outcome.**
+- **Salvage opportunity** — flavor-framed discovery (broken-down car, discarded laptop, etc.) yielding **typed salvage**: a small set of categories (e.g. Mechanical, Electronic, Chemical, Textile — names tunable) that recipes (§6.3) demand specifically.
+- **Text/Loot** — flavor text or a random-ish item grant.
+
+### Capability gating by zone type
+
+`type` controls what actions exist in the zone. Working set (extensible enum):
+
+- **Camp / Hub** — quests, shops, markets, crafting, banking. Safe or near-safe.
+- **Wilderness** — scavenge/travel only; no shops or crafting.
+- **Urban Ruins** — questing + scavenge; no shops, no crafting.
+- **Containment** — shops and markets available; **no questing**. High-risk trade hubs.
+
+The client renders/hides action buttons based on the zone's type; the server validates capability on every request (server-authoritative, per §9.5).
+
+### Quest travel (tiles)
+
+Quests send the player through **X random tiles** until reaching the destination tile(s) — a building. **Each tile rolls the zone's encounter wheel** (dangerous journeys reuse the same roller). On arrival: enter the building (interior event/objective) or return to the zone hub for turn-in. Tile count per quest is quest data, tunable for pacing.
+
+### Data model ripple (new tables/columns)
+
+- `zones` — the table above (+ tier/level-gating data, flavor-text pool reference).
+- `users.zone` stays a string name → joins to `zones.name` (or migrate to FK later; naming pass pending).
+- Salvage: stored in a `player_salvage` table (one row per type per player) rather than columns on `users` — keeps `users` clean and extends without migrations.
+- Quest system (M4): `quests`, `quest_progress` gain tile-position state (`tiles_remaining` / `current_tile`).
+
+---
+
+## 4. Character & Progression
+
+### 4.1 Core stats
+
+- **Strength (STR)** — melee damage, carry capacity
+- **Agility (AGI)** — evasion, flee success, initiative
+- **Toughness (TOU)** — max HP, damage reduction
+- **Wits (WIT)** — crit chance, loot quality, crafting speed
+
+Players gain **stat points** on level-up and allocate freely (build variety: tank, glass-cannon, scrapper, etc.).
+
+*Implementation note:* every combat stat in the live schema carries a paired `*_bonus` column (e.g. `strength` + `strength_bonus`, `armor_value` + `armor_value_bonus`, `attack_power` + `attack_power_bonus`) — base value from allocation, bonus value from gear/buffs. Combat math (§5) will use base + bonus as the effective value.
+
+### 4.2 Levels & XP
+
+- XP from kills, quests, and events.
+- Level curve tuned like SimpleMMO: fast early levels, steep tail.
+- Soft caps per zone tier so players outgrow content gradually.
+- Live schema includes `xp_to_level` (current threshold) alongside `xp` — leveling logic updates both on level-up.
+
+### 4.3 Prestige / Rebirth (stretch)
+
+- At max level, "restart" at level 1 keeping a permanent perk token.
+- Longer-term retention mechanic — decide scope in Phase 2.
+
+### 4.4 Achievements
+
+- Kill milestones, loot rarity collections, zone clears, social actions (trades, guild contributions). Grant cosmetic titles first; keep power rewards minimal to avoid pay-to-win feel.
+
+---
+
+## 5. Combat System (Turn-Based, Text-Driven)
+
+Modeled on SimpleMMO's battle flow:
+
+1. **Encounter:** server picks enemy (stats scaled to zone + random variance).
+2. **Round resolution:** player picks an action → server resolves both sides → round-by-round text log ("You swing the crowbar — hit! 34 damage. The Runner lunges — you evade.").
+3. **Player actions:**
+   - **Attack** (weapon-dependent: blunt, blade, firearm)
+   - **Heavy attack** (higher damage, stamina cost, telegraphed)
+   - **Block/Parry** (reduces incoming damage; timing-based payoff vs. enemy telegraphs)
+   - **Use item** (medkit, grenade, stim)
+   - **Flee** (success chance vs. AGI + enemy speed; failure = free enemy hit)
+4. **Enemy variety** via stat templates + special abilities:
+   - *Spitter:* ranged, ignores block
+   - *Brute:* high HP, heavy hits, slow
+   - *Runner:* fast, flees-block penalty
+   - *Alpha:* buffs nearby enemies (group encounters, later)
+5. **Death penalty:** brief respawn timer at enclave; small durability loss on gear. Avoid punishing XP loss — keep it friendly, SimpleMMO-style.
+
+---
+
+## 6. Items, Gear & Economy
+
+### 6.1 Item categories
+
+- **Weapons:** tiers 1–6 (zip ties and pipes → machetes → tactical rifles). Rarity: Common / Uncommon / Rare / Epic / Legendary with stat rolls.
+- **Armor:** slots — head, chest, legs, boots, trinket.
+- **Consumables:** food/water (restore stamina), medkits, grenades, ammo.
+- **Materials/junk:** crafting inputs; junk doubles as vendor trash.
+- **Cosmetics/titles:** no stat impact (potential monetization later — ethical F2P model).
+
+### 6.2 Inventory
+
+- Grid/list UI, weight or slot cap influenced by STR.
+- Equip, scrap, sell, or trade.
+
+### 6.3 Crafting & repair
+
+- Craft gear from materials at outpost workbench; recipes unlock by level/WIT.
+- Recipes demand **typed salvage** (see §3.5) in specific quantities.
+- Gear durability decays with use; repair costs currency (materials sink).
+
+### 6.4 Economy
+
+- **Currencies:** Caps (main), maybe a premium token deferred to Phase 3.
+- **Player market:** listing/auction house with tax (currency sink).
+- **Sinks:** repairs, crafting fees, market tax, consumables.
+- Anti-RMT basics: trade logging, listing caps at launch.
+
+---
+
+## 7. Social Systems
+
+- **Guilds/Factions ("Crews"):** shared chat, crew bank, crew perks, territory-free at launch (avoid feature bloat).
+- **Chat channels:** global, trade, crew. Moderate with profanity filter + report tools. **Status: basic socket.io chat is live** (rooms, send/broadcast — no persistence, auth, or moderation yet).
+- **Player encounters (zone-based):** see §3.5 — real players in the same zone; wave/trade/message; falls back to text/loot when the zone is empty. *(This supersedes "virtual survivor" ideas — the world's player density is whatever it is, honestly.)*
+- **PvP Arena:** opt-in 1v1 ladder with seasons and rankings; no loot-drop PvP at launch (toxicity control).
+- **Leaderboards:** XP, kills, arena rating, rarest loot.
+- **World events (Phase 3):** server-wide horde invasions — collective kill-goal events with reward tiers. Strong retention driver; ship after core is stable.
+
+---
+
+## 8. Quests & Narrative Content
+
+- **Tutorial chain** (~10 guided steps).
+- **Repeatable missions:** bounty board (kill N of X, collect N of Y) — cheap content with high reuse.
+- **Tile-travel quests:** per §3.5 — travel X random tiles through the zone (each tile rolls the encounter wheel) to a destination building; enter it or return to the hub for turn-in.
+- **Story arcs:** zone-clearing quest lines unlocking each tier; short lore drops as reward text.
+- **Daily/weekly challenges:** modest rewards, drives login habit.
+
+---
+
+## 9. Technical Architecture
+
+### 9.1 Overview
+
+```
+[React SPA] ⇄ HTTP/JSON (REST + WebSocket) ⇄ [Express API + socket.io] ⇄ [Neon PostgreSQL (Knex)]
+                                                                ⇄ [Redis: sessions, cooldowns, cache — later]
+```
+
+- **Frontend:** React 19 + Vite, plain JavaScript (ES Modules). **Material UI (MUI)** for components/styling. **Redux Toolkit** for state management. **socket.io-client** for realtime (chat live already).
+- **Backend:** Node.js + Express **5** + socket.io, **ESM** (`"type": "module"`). CORS configured for the Vite dev origin (localhost:5173). Auth via JWT (access + refresh) — **next up**.
+- **Database: LIVE.** **Neon PostgreSQL** (serverless, free tier, scale-to-zero) accessed via **Knex** (`pg` driver, pooled connection string from `.env`). Chosen over MongoDB for relational fit with GDD data models; free cloud tier removed the local-hosting blocker.
+- **Game logic layer (planned):** pure, unit-testable module (event roller — now fully specced per §3.5 — combat resolver, loot tables) — separate from Express route handlers. Decision pending: keep flat repo with growing directories (`routes/`, `db/`, `middleware/`, `services/`) vs. npm-workspace packages.
+- **Redis:** deferred until energy/cooldowns or battle state exist (M2/M3).
+
+### 9.2 Client repo structure (current, from https://github.com/eric138/undead-world-client)
+
+```
+undead-world-client/
+├── public/
+├── src/
+│   ├── components/
+│   │   └── Header.jsx        # MUI AppBar + menu
+│   ├── store/
+│   │   └── store.js          # Redux Toolkit configureStore, no slices yet
+│   ├── App.jsx
+│   └── main.jsx              # Provider wired
+├── eslint.config.js
+├── index.html
+├── package.json              # React 19, MUI, socket.io-client, Redux Toolkit
+└── vite.config.js            # react plugin only — needs /api proxy for dev
+```
+
+**Known client gaps (remaining for M1):** no router, no API client wrapper/JWT handling, no Vite `/api` dev proxy, no env config, empty store slices.
+
+### 9.3 API repo structure (current, from https://github.com/eric138/undead-world-api)
+
+```
+undead-world-api/
+├── db/
+│   ├── migrations/
+│   │   └── 20261206044747_create_users_table.js   # users table — LIVE (see §9.4)
+│   ├── seeds/                 # empty, reserved
+│   └── connection.js          # exports `db` (knex instance)
+├── knexfile.mjs               # repo root; reads DATABASE_URL from .env
+├── routes/
+│   └── users.js               # GET /users → live DB count (smoke-tested)
+├── socket/
+│   ├── socketHandler.js       # connection lifecycle, delegates to chatHandler
+│   └── chatHandler.js         # joinRoom / sendMessage → newMessage broadcast
+├── index.js                   # express + http + socket.io, ESM; PORT from env
+├── package.json               # express 5, socket.io 4, cors, knex, pg, dotenv;
+│                              # "type": "module"; npm run migrate / migrate:make
+├── .env.example               # committed config template (real .env gitignored)
+└── .env (gitignored) / .gitignore / README.md
+```
+
+**M1 server status:**
+- [x] ESM conversion (done, verified)
+- [x] `.env` + PORT config (dotenv)
+- [x] Neon Postgres provisioned + Knex connected
+- [x] First migration (`users` table) applied; `/users` endpoint returns live data
+- [x] Secrets audit passed (no credentials in repo); `.env.example` committed
+- [ ] Client `.gitignore` hardening: add `.env` / `.env.*` entries
+- [ ] GitHub secret scanning + push protection enabled on both repos
+- [ ] Auth/JWT: register, login, protected routes, bcrypt
+- [ ] `/health` endpoint (DB ping)
+- [ ] helmet + rate limiting
+- [ ] Test runner (jest) wired
+
+### 9.4 Canonical `users` schema (implemented, migration 20261206044747)
+
+This is the live table in Neon — replaces the earlier sketch. Auth fields:
+
+| Column | Type / default | Purpose |
+|---|---|---|
+| `id` | uuid, PK, auto-uuid | identity |
+| `character_name` | varchar(32), unique, not null | player name (note: `character_name`, not `username`) |
+| `email` | varchar(255), unique, not null | login + contact |
+| `password_hash` | varchar(255), not null | bcrypt hash |
+| `account_created` | timestamptz, default now() | account metadata |
+
+Progression:
+
+| Column | Default | Purpose |
+|---|---|---|
+| `level` | 1 | current level |
+| `xp` | 0 | accumulated XP |
+| `xp_to_level` | 1 | threshold for next level |
+| `stat_points` | 0 | unspent allocation points |
+
+Stats — each base stat has a paired `*_bonus` column (gear/buffs), effective value = base + bonus:
+
+| Base | Bonus | Default |
+|---|---|---|
+| `strength` | `strength_bonus` | 1 |
+| `agility` | `agility_bonus` | 1 |
+| `toughness` | `toughness_bonus` | 1 |
+| `wit` | `wit_bonus` | 1 |
+| `hp` / `max_hp` | — | 10 |
+| `armor_value` | `armor_value_bonus` | 0 |
+| `attack_power` | `attack_power_bonus` | 0 |
+
+World & economy:
+
+| Column | Type / default | Purpose |
+|---|---|---|
+| `energy` / `max_energy` | int, 10 | scavenge budget |
+| `energy_updated_at` | timestamptz, now() | energy regen clock |
+| `zone` | varchar(255), `'wilderness camp'` | current location (joins to `zones.name`, §3.5) |
+| `caps` | int, 0 | currency |
+| `created_at` / `updated_at` | timestamps | row metadata |
+
+Design implications to carry into future systems:
+- Registration takes `character_name` + `email` + `password` (no username field).
+- Combat math (§5) reads `base + bonus` for every stat; gear equipping writes into `*_bonus` columns.
+- Stat allocation spends `stat_points`; starting base stats are 1 (tune later — §12 numbers question applies).
+- `zone` is a string today; when the `zones` table (§3.5) ships, it joins on name — FK migration optional later.
+- Planned tables now include: `zones`, `player_salvage` (§3.5); plus `items`, `player_items`, `battles`, `market_listings`, `guilds`, `guild_members`, `quests`, `quest_progress`, `achievements`, `leaderboard_snapshots`.
+
+### 9.5 Critical design constraints
+
+- **Server-authoritative:** all RNG, combat math, and energy on the server. Client renders; client never decides outcomes (anti-cheat).
+- **Idempotent action endpoints** with cooldown enforcement to stop macro abuse of the scavenge button.
+- **Seeded RNG** for battles so battle logs can be replayed/audited.
+- **Socket auth:** current chat accepts any connection — before beta, bind sockets to the JWT session so chat/battle events can't be spoofed.
+- **Secrets hygiene:** `.env` (DATABASE_URL, JWT_SECRET) stays gitignored; **secrets audit passed 06 Dec 2026** (no credentials in repo, `.gitignore` verified, `.env.example` committed as config template). Rotate Neon credentials if ever exposed.
+
+### 9.6 Dev-environment notes (Termux)
+
+- Development happens on Android via Termux; gotchas recorded so they don't bite twice:
+  - Knex CLI auto-discovery scans up to `/data/data` → EACCES. Fix: explicit `--knexfile` flag (kept in npm scripts).
+  - Knex `--esm` flag uses the obsolete `esm` polyfill → crashes on modern Node. Fix: don't use `--esm`; a root-level `.mjs` knexfile works natively (Knex ≥ 2.3).
+  - Knexfile must live at repo root (paths resolve relative to it); migrations are plain `.js` files using `export async function up/down`.
+  - Neon scale-to-zero: first query after idle takes ~extra 500ms — expected, not a bug.
+  - nodemon may need `--legacy-watch` on Android filesystems if reload-on-save fails.
+  - Git workflow note: local builds can outrun pushes — verify remote freshness when auditing (`git status` before pushing, `.env` must never appear staged).
+
+---
+
+## 10. Monetization (deferred — record intent now)
+
+- Free to play at launch, no payments until retention is proven.
+- Candidate model (ethical F2P): cosmetics, titles, inventory/bank space upgrades, battle-log themes. **No** purchasable power, no loot boxes.
+- Decide formally in Phase 3.
+
+---
+
+## 11. Milestones & Roadmap
+
+| Phase | Deliverable | Exit criteria |
+|-------|-------------|---------------|
+| **M1 — Foundation** | DB schema + connection (**done**), auth/JWT, .env config (**done**), React router + API client, health-checked API, CI | Deployable skeleton; login/logout works |
+| **M2 — Core loop** | `zones` table + seeds, **event roller** (weighted single roll per §3.5), loot drops, inventory, equip, leveling/stats | A player can farm and gear up end-to-end |
+| **M3 — Combat** | Turn-based battle engine, 4 enemy templates, item use, flee/death | Battles are winnable, losable, and logged |
+| **M4 — World** | 3 zone tiers, travel gating, zone flavor text pools, **tile-travel quests** (§3.5) | Meaningful progression for ~5 hours of play |
+| **M5 — Economy** | Crafting (typed salvage consumption), durability/repair, player market, currency sinks | Closed-loop economy; no infinite-money exploits |
+| **M6 — Social** | Crews, persisted/authenticated chat, player encounters (wave/trade/message per §3.5), first leaderboard | Friends can group up and compete |
+| **M7 — Polish & beta** | Arena PvP, tutorials, achievements, moderation, balance pass | Public beta with retention instrumentation |
+
+*Note: basic socket chat shipped early (both repos) — M6 now focuses on chat persistence, authentication, and channel structure rather than building from scratch.*
+
+---
+
+## 12. Open Questions / TODO
+
+- [ ] Energy/cooldown numbers: how many actions per hour is the target? *(live schema starts at 10/max 10 — tune)*
+- [ ] Starting stats default to 1 (live schema) vs. original draft's 5 — confirm intended starting build before M2.
+- [ ] PvP at launch: arena only, or open-world flagging later?
+- [ ] Currency name & full naming pass ("SCAVENGE" verb, zone names, outpost name are all placeholders — `'wilderness camp'` is the first real zone name).
+- [ ] Single shard vs. sharded worlds for launch.
+- [ ] Data privacy/GDPR baseline for account emails.
+- [ ] Admin/moderation tooling scope for beta.
+- [x] ~~Module system: CommonJS or ESM?~~ **Decision: ESM. Done — verified in repo.**
+- [x] ~~Database: local Postgres impossible on Termux; MongoDB considered for free tier.~~ **Decision: Neon (free serverless Postgres) + Knex. Live and smoke-tested.**
+- [x] ~~Users schema finalization~~ **Done — real schema implemented and audited; see §9.4.** Future migrations extend it.
+- [x] ~~Zone system design~~ **Done — §3.5: data-driven zones, weighted single roll, capability gating, real-player-only encounters with text/loot fallback, tile-travel quests, typed salvage.**
+- [ ] Repo layout: flat with directories (`routes/`, `db/`, ...) — working well so far; workspace packages revisit if game-core isolation is needed (M2).
+
+**Build queue (next work session):**
+1. Client `.gitignore` hardening (add `.env` / `.env.*`)
+2. GitHub secret scanning + push protection on both repos
+3. Auth/JWT implementation (register, login, bcrypt, protected routes — takes `character_name` + `email` + `password` per §9.4)
+
+---
+
+## 13. Art & Visual Assets — TODO
+
+Style/tone to honor: dark comedy with teeth (§3) — the art should smirk without being parody.
+
+- [ ] **Logo** — decide form first: text-only wordmark vs. icon + wordmark. Must legibly survive ~32px (favicon) and look composed large (splash, store listings).
+- [ ] **Banner piece** — "Undead World" full name in custom art text or a good font. Uses: title screen backdrop, store hero image. Aspect ratio TBD (Steam capsule conventions are a useful reference even for web games).
+- [ ] **Zombie avatar** — enemy portrait/icon. **Research task: proper avatar sizes** for (a) in-game UI portrait (typical 64×64–256×256 square) and (b) platform/social avatars (Discord & Google Play 512×512, Apple 1024×1024). Recommendation: create a 512×512 master, export down.
+- [ ] **(Companion, optional)** Player-character avatar — needed if survivor-vs-survivor encounters (§3.5 wave/trade) ever show faces.
+
+**Art-direction decisions to settle before producing assets:**
+- [ ] Style: pixel art / comic / painterly / flat vector — must harmonize with the dark-comedy tone.
+- [ ] Color mood: sickly greens/grays with red accents (genre default) vs. something more playful.
+- [ ] Production route: self-made / commissioned / AI-assisted — each has different pipeline and licensing implications.
+
+---
+
+## Appendix A — Terminology
+
+- **Event roller** — server module that picks a random outcome for a scavenge action (weighted single roll over zone chances, §3.5).
+- **Zone tier** — difficulty band of the world map.
+- **Crew** — the game's guild/player-clan entity.
+- **Sink** — mechanic that removes currency from the economy (repairs, taxes).
+- **Salvage** — typed crafting resource obtained from salvage-opportunity encounters (§3.5).
+
+## Appendix B — Changelog
+
+- **0.1** — Initial GDD draft: vision, loops, world, systems, architecture, roadmap.
+- **0.2** — Added Repositories section (client URL); §9 updated for real client stack (React 19, MUI, Redux Toolkit, socket.io-client); §9.2 client tree + M1 gap list; socket.io intent question logged.
+- **0.3** — Added API repo URL; §9.3 API tree + gap list; chat status noted in §7; socket-auth constraint added (§9.5); M1/M6 reframed; open questions extended (module system, repo layout).
+- **0.4** — Repo refresh after user pushes: `routes/users.js` stub added to tree; ESM decision recorded in §12.
+- **0.5** — DB milestone: Neon Postgres + Knex chosen and live (decision logged in §12); first migration (`users`) applied; `/users` smoke-tested against cloud DB; API tree updated with `db/`, root `knexfile.mjs`; Neon console link added to header; §9.6 Termux dev-notes appendix; M1 checklist started; this changelog added.
+- **0.6** — Canonical `users` schema documented from the live migration (§9.4): `character_name`, `xp_to_level`, `*_bonus` stat pairs, `armor_value`/`attack_power`, `max_energy`, string `zone` starting at `'wilderness camp'`, `caps` default 0. Secrets audit passed; `.env.example` added to API repo (§9.3, §9.5). Auth flagged as next M1 item. Doc filename unified: `UndeadWorldGDD.md` is the single source of truth.
+- **0.7** — §3 Setting & World finalized: new premise (lab experiment gone wrong, national scale, dark-comedy undertone via "lucky" scare quotes, simple SimpleMMO-appropriate treatment), starter enclave set to **Wilderness Camp** (matches live schema default), "Outpost 9" placeholder retired. Zone table and bullets unchanged.
+- **0.8** — **New §3.5 Zones System:** data-driven zones (`name`, `type`, four percentage chances), weighted-single-roll event resolution (four chances + quiet step), capability gating by zone type (Camp/Hub, Wilderness, Urban Ruins, Containment), encounter types incl. real-player encounters with text/loot fallback, tile-travel quest journeys (roll per tile), typed salvage (Mechanical/Electronic/Chemical/Textile) stored in `player_salvage`. Ripple edits: §6.3 typed salvage recipes; §7 zone-based player encounters; §8 tile-travel quests; §9.1/§9.4/§11 updated for `zones` + `player_salvage` tables and the now-specced event roller; §12 zone-design question closed.
+- **0.9** — New §13 Art & Visual Assets TODO (logo, banner, zombie avatar + size research, style/color/production-route decisions). Build queue formalized in §12: gitignore hardening → GitHub secret scanning → auth/JWT. Client tree updated with `Header.jsx` + wired Provider. GDD migrated to a public supporting-docs repo (`undead-world-docs`) as its canonical home; this file is now version-controlled and readable directly from GitHub.
