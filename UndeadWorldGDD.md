@@ -1,10 +1,10 @@
 # Game Design Document — *Undead World*
 
-**Version:** 0.9
+**Version:** 0.10
 **Genre:** Text-based MMORPG (browser, PVE/PVP hybrid, progression-driven)
 **Inspiration:** SimpleMMO
 **Tech Stack:** JavaScript — Node.js + Express backend, React frontend
-**Status:** Pre-production (M1 in progress)
+**Status:** Pre-production (M1 nearly complete — auth/JWT is the sole remaining server item)
 
 ## Repositories & Infrastructure
 
@@ -12,7 +12,7 @@
 - **Server (backend/API):** https://github.com/eric138/undead-world-api
 - **Supporting docs:** https://github.com/eric138/undead-world-docs *(this file)*
 - **Database (Neon Postgres, dev):** https://console.neon.tech/app/org-broad-river-11770585/projects
-- **Dev environment:** Termux (Android) — Node 26, ESM everywhere
+- **Dev environments:** Termux on Android (primary) + Windows desktop — Node 26, ESM everywhere
 
 ---
 
@@ -230,10 +230,11 @@ Modeled on SimpleMMO's battle flow:
 ```
 
 - **Frontend:** React 19 + Vite, plain JavaScript (ES Modules). **Material UI (MUI)** for components/styling. **Redux Toolkit** for state management. **socket.io-client** for realtime (chat live already).
-- **Backend:** Node.js + Express **5** + socket.io, **ESM** (`"type": "module"`). CORS configured for the Vite dev origin (localhost:5173). Auth via JWT (access + refresh) — **next up**.
+- **Backend:** Node.js + Express **5** + socket.io, **ESM** (`"type": "module"`). **helmet** security headers and **express-rate-limit** (global 100 req/15 min per IP) active. CORS configured for the Vite dev origin (localhost:5173). Auth via JWT (access + refresh) — **next up**.
 - **Database: LIVE.** **Neon PostgreSQL** (serverless, free tier, scale-to-zero) accessed via **Knex** (`pg` driver, pooled connection string from `.env`). Chosen over MongoDB for relational fit with GDD data models; free cloud tier removed the local-hosting blocker.
 - **Game logic layer (planned):** pure, unit-testable module (event roller — now fully specced per §3.5 — combat resolver, loot tables) — separate from Express route handlers. Decision pending: keep flat repo with growing directories (`routes/`, `db/`, `middleware/`, `services/`) vs. npm-workspace packages.
 - **Redis:** deferred until energy/cooldowns or battle state exist (M2/M3).
+- **Testing:** jest wired via `cross-env NODE_OPTIONS=--experimental-vm-modules jest` (cross-platform for Termux + Windows); sanity test in place; real tests arrive with game-core logic (M2/M3).
 
 ### 9.2 Client repo structure (current, from https://github.com/eric138/undead-world-client)
 
@@ -259,6 +260,8 @@ undead-world-client/
 
 ```
 undead-world-api/
+├── __tests__/
+│   └── sanity.test.js        # jest canary (npm test → cross-env NODE_OPTIONS=--experimental-vm-modules jest)
 ├── db/
 │   ├── migrations/
 │   │   └── 20261206044747_create_users_table.js   # users table — LIVE (see §9.4)
@@ -266,13 +269,16 @@ undead-world-api/
 │   └── connection.js          # exports `db` (knex instance)
 ├── knexfile.mjs               # repo root; reads DATABASE_URL from .env
 ├── routes/
+│   ├── health.js              # GET /health → { status, db, uptime } (DB ping)
 │   └── users.js               # GET /users → live DB count (smoke-tested)
 ├── socket/
 │   ├── socketHandler.js       # connection lifecycle, delegates to chatHandler
 │   └── chatHandler.js         # joinRoom / sendMessage → newMessage broadcast
-├── index.js                   # express + http + socket.io, ESM; PORT from env
-├── package.json               # express 5, socket.io 4, cors, knex, pg, dotenv;
-│                              # "type": "module"; npm run migrate / migrate:make
+├── index.js                   # express + http + socket.io, ESM; PORT from env;
+│                              # helmet + global rate limit (100 req/15 min) + CORS
+├── package.json               # express 5, socket.io 4, cors, knex, pg, dotenv,
+│                              # helmet, express-rate-limit; dev: nodemon, jest,
+│                              # cross-env; "type": "module"
 ├── .env.example               # committed config template (real .env gitignored)
 └── .env (gitignored) / .gitignore / README.md
 ```
@@ -283,12 +289,13 @@ undead-world-api/
 - [x] Neon Postgres provisioned + Knex connected
 - [x] First migration (`users` table) applied; `/users` endpoint returns live data
 - [x] Secrets audit passed (no credentials in repo); `.env.example` committed
-- [ ] Client `.gitignore` hardening: add `.env` / `.env.*` entries
-- [ ] GitHub secret scanning + push protection enabled on both repos
-- [ ] Auth/JWT: register, login, protected routes, bcrypt
-- [ ] `/health` endpoint (DB ping)
-- [ ] helmet + rate limiting
-- [ ] Test runner (jest) wired
+- [x] Client `.gitignore` hardening: `.env` / `.env.*` entries added
+- [x] GitHub secret scanning + push protection enabled on all repos
+- [x] `/health` endpoint (DB ping)
+- [x] helmet security headers
+- [x] Global rate limiting (express-rate-limit, 100 req/15 min)
+- [x] Test runner (jest + cross-env) wired with sanity test
+- [ ] **Auth/JWT: register, login, protected routes, bcrypt** ← sole remaining M1 server item
 
 ### 9.4 Canonical `users` schema (implemented, migration 20261206044747)
 
@@ -346,17 +353,22 @@ Design implications to carry into future systems:
 - **Idempotent action endpoints** with cooldown enforcement to stop macro abuse of the scavenge button.
 - **Seeded RNG** for battles so battle logs can be replayed/audited.
 - **Socket auth:** current chat accepts any connection — before beta, bind sockets to the JWT session so chat/battle events can't be spoofed.
+- **Rate limiting tiers:** global limiter (100 req/15 min) is the floor; auth endpoints get a stricter dedicated limiter (brute-force defense) when auth lands; per-action scavenge limits come with M2 cooldowns.
+- **Trust proxy:** do NOT enable `app.set('trust proxy')` during local dev — misconfiguration allows IP spoofing. It's a deploy-day concern only.
 - **Secrets hygiene:** `.env` (DATABASE_URL, JWT_SECRET) stays gitignored; **secrets audit passed 06 Dec 2026** (no credentials in repo, `.gitignore` verified, `.env.example` committed as config template). Rotate Neon credentials if ever exposed.
 
-### 9.6 Dev-environment notes (Termux)
+### 9.6 Dev-environment notes (Termux + Windows)
 
-- Development happens on Android via Termux; gotchas recorded so they don't bite twice:
+Development happens on Android via Termux (primary) and a Windows desktop; gotchas recorded so they don't bite twice:
   - Knex CLI auto-discovery scans up to `/data/data` → EACCES. Fix: explicit `--knexfile` flag (kept in npm scripts).
   - Knex `--esm` flag uses the obsolete `esm` polyfill → crashes on modern Node. Fix: don't use `--esm`; a root-level `.mjs` knexfile works natively (Knex ≥ 2.3).
   - Knexfile must live at repo root (paths resolve relative to it); migrations are plain `.js` files using `export async function up/down`.
   - Neon scale-to-zero: first query after idle takes ~extra 500ms — expected, not a bug.
   - nodemon may need `--legacy-watch` on Android filesystems if reload-on-save fails.
   - Git workflow note: local builds can outrun pushes — verify remote freshness when auditing (`git status` before pushing, `.env` must never appear staged).
+  - Jest on ESM: `"test": "cross-env NODE_OPTIONS=--experimental-vm-modules jest"` — cross-platform (Windows + Termux); do NOT call `node_modules/.bin/jest` directly (it's a bash shim, breaks on Windows).
+  - Shell one-liners: PowerShell-compatible only (`curl.exe` not `curl`; `1..15 | ForEach-Object { ... }`).
+  - New-machine bootstrap: clone → `npm install` → recreate `.env` from `.env.example` (DATABASE_URL from Neon console, fresh JWT_SECRET via crypto.randomBytes) → `git check-ignore .env` → smoke test `/health` + `/users`.
 
 ---
 
@@ -372,7 +384,7 @@ Design implications to carry into future systems:
 
 | Phase | Deliverable | Exit criteria |
 |-------|-------------|---------------|
-| **M1 — Foundation** | DB schema + connection (**done**), auth/JWT, .env config (**done**), React router + API client, health-checked API, CI | Deployable skeleton; login/logout works |
+| **M1 — Foundation** | DB schema + connection (**done**), auth/JWT, .env config (**done**), React router + API client, health-checked API (**done**), CI | Deployable skeleton; login/logout works |
 | **M2 — Core loop** | `zones` table + seeds, **event roller** (weighted single roll per §3.5), loot drops, inventory, equip, leveling/stats | A player can farm and gear up end-to-end |
 | **M3 — Combat** | Turn-based battle engine, 4 enemy templates, item use, flee/death | Battles are winnable, losable, and logged |
 | **M4 — World** | 3 zone tiers, travel gating, zone flavor text pools, **tile-travel quests** (§3.5) | Meaningful progression for ~5 hours of play |
@@ -399,10 +411,17 @@ Design implications to carry into future systems:
 - [x] ~~Zone system design~~ **Done — §3.5: data-driven zones, weighted single roll, capability gating, real-player-only encounters with text/loot fallback, tile-travel quests, typed salvage.**
 - [ ] Repo layout: flat with directories (`routes/`, `db/`, ...) — working well so far; workspace packages revisit if game-core isolation is needed (M2).
 
-**Build queue (next work session):**
-1. Client `.gitignore` hardening (add `.env` / `.env.*`)
-2. GitHub secret scanning + push protection on both repos
-3. Auth/JWT implementation (register, login, bcrypt, protected routes — takes `character_name` + `email` + `password` per §9.4)
+**Build queue (current):**
+1. ~~Client `.gitignore` hardening~~ ✅
+2. ~~GitHub secret scanning + push protection~~ ✅
+3. ~~`.env.example`~~ ✅
+4. ~~`/health` endpoint~~ ✅
+5. ~~helmet~~ ✅
+6. ~~Rate limiting~~ ✅
+7. ~~Test runner (jest + cross-env)~~ ✅
+8. **Auth/JWT** ← next build session
+9. Client M1 gaps: router, API client + JWT handling, Vite `/api` proxy, store slices
+10. M2: `zones` table + seeds, event roller, loot, inventory, leveling
 
 ---
 
@@ -441,3 +460,4 @@ Style/tone to honor: dark comedy with teeth (§3) — the art should smirk witho
 - **0.7** — §3 Setting & World finalized: new premise (lab experiment gone wrong, national scale, dark-comedy undertone via "lucky" scare quotes, simple SimpleMMO-appropriate treatment), starter enclave set to **Wilderness Camp** (matches live schema default), "Outpost 9" placeholder retired. Zone table and bullets unchanged.
 - **0.8** — **New §3.5 Zones System:** data-driven zones (`name`, `type`, four percentage chances), weighted-single-roll event resolution (four chances + quiet step), capability gating by zone type (Camp/Hub, Wilderness, Urban Ruins, Containment), encounter types incl. real-player encounters with text/loot fallback, tile-travel quest journeys (roll per tile), typed salvage (Mechanical/Electronic/Chemical/Textile) stored in `player_salvage`. Ripple edits: §6.3 typed salvage recipes; §7 zone-based player encounters; §8 tile-travel quests; §9.1/§9.4/§11 updated for `zones` + `player_salvage` tables and the now-specced event roller; §12 zone-design question closed.
 - **0.9** — New §13 Art & Visual Assets TODO (logo, banner, zombie avatar + size research, style/color/production-route decisions). Build queue formalized in §12: gitignore hardening → GitHub secret scanning → auth/JWT. Client tree updated with `Header.jsx` + wired Provider. GDD migrated to a public supporting-docs repo (`undead-world-docs`) as its canonical home; this file is now version-controlled and readable directly from GitHub.
+- **0.10** — Infrastructure mini-batch closed out after verification via `git ls-files`: `.env.example`, client gitignore hardening, secret scanning + push protection (all repos), `/health` endpoint (DB ping), helmet, global rate limiting (100 req/15 min via express-rate-limit), jest test runner (`cross-env NODE_OPTIONS=--experimental-vm-modules jest`, sanity test in `__tests__/`). §9.1/§9.3/§9.5/§9.6 updated to reflect live state (incl. rate-limit tiers plan, trust-proxy warning, Windows/Termux dual-environment notes, new-machine bootstrap recipe). §12 build queue items 1–7 marked done; **auth/JWT is the sole remaining M1 server item**. Project instructions updated separately in Lumo Project settings.
