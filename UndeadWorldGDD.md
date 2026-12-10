@@ -1,10 +1,10 @@
 # Game Design Document — *Undead World*
 
-**Version:** 0.11
+**Version:** 0.12
 **Genre:** Text-based MMORPG (browser, PVE/PVP hybrid, progression-driven)
 **Inspiration:** SimpleMMO
 **Tech Stack:** JavaScript — Node.js + Express backend, React frontend
-**Status:** Pre-production (M1 server-side complete — auth/JWT implemented and smoke-tested; remaining M1 items are client-side)
+**Status:** Pre-production (M1 server-side complete and test-covered; remaining M1 items are client-side)
 
 ## Repositories & Infrastructure
 
@@ -202,7 +202,7 @@ Modeled on SimpleMMO's battle flow:
 ## 7. Social Systems
 
 - **Guilds/Factions ("Crews"):** shared chat, crew bank, crew perks, territory-free at launch (avoid feature bloat).
-- **Chat channels:** global, trade, crew. Moderate with profanity filter + report tools. **Status: basic socket.io chat is live** (rooms, send/broadcast — no persistence, auth, or moderation yet).
+- **Chat channels:** global, trade, crew. Moderate with profanity filter + report tools. **Status: chat is TEMPORARILY DARK** — the previously-anonymous socket chat has no usable entry point now that auth is the spine (no client login UI/token yet). Restores with the client-M1 auth flow (login/register → JWT → authenticated socket), which is the intended end-state anyway per §9.5 socket-auth constraint.
 - **Player encounters (zone-based):** see §3.5 — real players in the same zone; wave/trade/message; falls back to text/loot when the zone is empty. *(This supersedes "virtual survivor" ideas — the world's player density is whatever it is, honestly.)*
 - **PvP Arena:** opt-in 1v1 ladder with seasons and rankings; no loot-drop PvP at launch (toxicity control).
 - **Leaderboards:** XP, kills, arena rating, rarest loot.
@@ -229,12 +229,13 @@ Modeled on SimpleMMO's battle flow:
                                                                 ⇄ [Redis: sessions, cooldowns, cache — later]
 ```
 
-- **Frontend:** React 19 + Vite, plain JavaScript (ES Modules). **Material UI (MUI)** for components/styling. **Redux Toolkit** for state management. **socket.io-client** for realtime (chat live already).
+- **Frontend:** React 19 + Vite, plain JavaScript (ES Modules). **Material UI (MUI)** for components/styling. **Redux Toolkit** for state management. **socket.io-client** for realtime (chat currently dark pending client auth — see §7).
 - **Backend:** Node.js + Express **5** + socket.io, **ESM** (`"type": "module"`). **helmet** security headers and **express-rate-limit** (global 100 req/15 min per IP, plus dedicated auth limiters per §9.5) active. CORS configured for the Vite dev origin (localhost:5173). **Auth is LIVE:** JWT access tokens via `jsonwebtoken`, hashing via `bcryptjs` (cost 12). Endpoints: `POST /auth/register`, `POST /auth/login`, protected `GET /users/me`. Token expiry is env-driven (`JWT_EXPIRES_IN`, default `7d`); refresh tokens and revocation deferred to the socket.io auth pass. Client session model: Bearer token in `localStorage` (stay-logged-in on same machine; XSS tradeoff accepted at M1).
+- **App structure:** `app.js` builds and exports the Express app (helmet, CORS, `express.json`, route mounts; `import 'dotenv/config'` as the **first** import so import-time env checks pass); `index.js` is entry-only: create HTTP server, attach socket.io, listen. Supertest imports `app.js` port-free for tests.
 - **Database: LIVE.** **Neon PostgreSQL** (serverless, free tier, scale-to-zero) accessed via **Knex** (`pg` driver, pooled connection string from `.env`). Chosen over MongoDB for relational fit with GDD data models; free cloud tier removed the local-hosting blocker.
 - **Game logic layer (planned):** pure, unit-testable module (event roller — now fully specced per §3.5 — combat resolver, loot tables) — separate from Express route handlers. Decision pending: keep flat repo with growing directories (`routes/`, `db/`, `middleware/`, `services/`) vs. npm-workspace packages.
 - **Redis:** deferred until energy/cooldowns or battle state exist (M2/M3).
-- **Testing:** jest wired via `cross-env NODE_OPTIONS=--experimental-vm-modules jest` (cross-platform for Termux + Windows); sanity test in place; full auth suite parked (see §12 build queue); broader tests arrive with game-core logic (M2/M3).
+- **Testing:** jest **pinned to 29.7.0** (jest 30.5.2 fails config validation on Node 26/Termux — see §9.6) via `cross-env NODE_OPTIONS="--experimental-vm-modules --disable-warning=ExperimentalWarning" jest` (cross-platform for Termux + Windows). Suite: sanity test + full auth suite (10 tests total, see §9.3). Broader tests arrive with game-core logic (M2/M3).
 
 ### 9.2 Client repo structure (current, from https://github.com/eric138/undead-world-client)
 
@@ -250,7 +251,9 @@ undead-world-client/
 │   └── main.jsx              # Provider wired
 ├── eslint.config.js
 ├── index.html
-├── package.json              # React 19, MUI, socket.io-client, Redux Toolkit
+├── package.json              # React 19, MUI, socket.io-client, Redux Toolkit;
+│                             # ws override ^8.23.2 (security); .env.* gitignored;
+│                             # NO socket.io server-lib (removed, audit 0 vulns)
 └── vite.config.js            # react plugin only — needs /api proxy for dev
 ```
 
@@ -261,32 +264,38 @@ undead-world-client/
 ```
 undead-world-api/
 ├── __tests__/
-│   └── sanity.test.js        # jest canary (npm test → cross-env NODE_OPTIONS=--experimental-vm-modules jest)
+│   ├── sanity.test.js        # jest canary
+│   └── auth.test.js          # 10 tests: register/login/me + reservation guard;
+│                             # __uw_ test namespace, 20s hook timeouts
+├── app.js                    # builds & exports the Express app (helmet, CORS, json, routes);
+│                             # dotenv FIRST import — no listen here
 ├── db/
 │   ├── migrations/
 │   │   └── 20261206044747_create_users_table.js   # users table — LIVE (see §9.4)
 │   ├── seeds/                 # empty, reserved
 │   └── connection.js          # exports `db` (knex instance)
-├── knexfile.mjs               # repo root; reads DATABASE_URL from .env
+├── knexfile.mjs               # repo root; reads DATABASE_URL from .env;
+│                             # defines development + test environments
 ├── middleware/
 │   └── auth.js                # signToken(user) + requireAuth — JWT Bearer verification, attaches req.user
 ├── routes/
-│   ├── auth.js                # POST /auth/register, POST /auth/login; per-route rate limiters; dummy-hash timing defense
+│   ├── auth.js                # POST /auth/register, POST /auth/login; per-route rate limiters;
+│   │                          # dummy-hash timing defense; reserved-name guard (§9.5)
 │   ├── health.js              # GET /health → { status, db, uptime } (DB ping)
 │   └── users.js               # GET /users → live DB count (smoke-tested) + GET /users/me (protected; explicit safe-column select)
 ├── socket/
 │   ├── socketHandler.js       # connection lifecycle, delegates to chatHandler
 │   └── chatHandler.js         # joinRoom / sendMessage → newMessage broadcast
-├── index.js                   # express + http + socket.io, ESM; PORT from env;
-│                              # helmet + global rate limit (100 req/15 min) + CORS
+├── index.js                   # entry point only: http server + socket.io attach + listen
 ├── package.json               # express 5, socket.io 4, cors, knex, pg, dotenv,
 │                              # helmet, express-rate-limit, jsonwebtoken, bcryptjs;
-│                              # dev: nodemon, jest, cross-env, supertest; "type": "module"
+│                              # dev: nodemon, jest ~29.7.0, cross-env, supertest; "type": "module";
+│                              # test script uses quoted NODE_OPTIONS (--experimental-vm-modules + --disable-warning)
 ├── .env.example               # committed config template (real .env gitignored); documents JWT_SECRET + JWT_EXPIRES_IN
 └── .env (gitignored) / .gitignore / README.md
 ```
 
-**M1 server status:**
+**M1 server status: ALL ITEMS COMPLETE** (auth/JWT done and smoke-tested, v0.11; test-hardening batch, v0.12):
 - [x] ESM conversion (done, verified)
 - [x] `.env` + PORT config (dotenv)
 - [x] Neon Postgres provisioned + Knex connected
@@ -296,11 +305,12 @@ undead-world-api/
 - [x] GitHub secret scanning + push protection enabled on all repos
 - [x] `/health` endpoint (DB ping)
 - [x] helmet security headers
-- [x] Global rate limiting (express-rate-limit, 100 req/15 min)
-- [x] Test runner (jest + cross-env) wired with sanity test
-- [x] **Auth/JWT: register, login, protected route, bcrypt** — implemented and smoke-tested (register → token → `/users/me` 200 → login ok / wrong-password 401; see §9.1)
+- [x] Global rate limiting (express-rate-limit, 100 req/15 min) + per-route auth limiters
+- [x] Test runner (jest + cross-env) wired; **auth suite: 10 tests, all green**
+- [x] Auth/JWT: register, login, protected route, bcrypt — smoke-tested (register → token → `/users/me` 200 → login ok / wrong-password 401)
+- [x] Reserved name namespace: `__` blocked, `__uw_*` exempt only under NODE_ENV=test (fail-closed)
 
-**M1 server status: ALL ITEMS COMPLETE.** Remaining M1 work is client-side (§9.2 gaps). Parked: full Jest auth suite, delete `smoketest` row from Neon (created during live smoke tests).
+Remaining M1 work is client-side (§9.2 gaps). Server-side parked/deferred: none.
 
 ### 9.4 Canonical `users` schema (implemented, migration 20261206044747)
 
@@ -348,6 +358,7 @@ World & economy:
 Design implications to carry into future systems:
 - Registration takes `character_name` + `email` + `password` (no username field). Login is by `character_name` + password (email is contact/recovery, not a login handle — revisit later if desired).
 - New registrations write `password_hash` (bcrypt, cost 12); legacy/dev rows with `''` hash cannot log in. Unique-violation on name or email maps to 409 with a distinguishing message.
+- **Reserved names:** `__`-prefixed character names are rejected at registration (§9.5). The `__uw_*` family exists solely for automated tests.
 - Combat math (§5) reads `base + bonus` for every stat; gear equipping writes into `*_bonus` columns.
 - Stat allocation spends `stat_points`; starting base stats are 1 (tune later — §12 numbers question applies).
 - `zone` is a string today; when the `zones` table (§3.5) ships, it joins on name — FK migration optional later.
@@ -358,9 +369,10 @@ Design implications to carry into future systems:
 - **Server-authoritative:** all RNG, combat math, and energy on the server. Client renders; client never decides outcomes (anti-cheat).
 - **Idempotent action endpoints** with cooldown enforcement to stop macro abuse of the scavenge button.
 - **Seeded RNG** for battles so battle logs can be replayed/audited.
-- **Socket auth:** current chat accepts any connection — before beta, bind sockets to the JWT session so chat/battle events can't be spoofed.
+- **Socket auth:** current chat accepts any connection — before beta, bind sockets to the JWT session so chat/battle events can't be spoofed. *(Immediate corollary: chat is dark until the client provides a login flow and token — see §7.)*
 - **Rate limiting tiers:** global limiter (100 req/15 min) is the floor; **auth limiters are LIVE** — login 10 attempts/15 min, register 20/hour (both return JSON errors, standard headers). Per-action scavenge limits come with M2 cooldowns.
 - **Enumeration defense (live):** login always performs a bcrypt compare — against a constant dummy hash when the user doesn't exist — so response timing doesn't reveal account existence; uniform `Invalid credentials` error for unknown user / wrong password / empty legacy hash.
+- **Reserved names (live):** `__`-prefixed character names are infrastructure-reserved and rejected at registration. The `__uw_*` family is exempt **only** when `NODE_ENV=test` (jest); production cannot register `__uw_*` names without an explicit environment misconfiguration (fail-closed). Automated tests use the namespace exclusively and sweep `__uw_%` before/after runs.
 - **Trust proxy:** do NOT enable `app.set('trust proxy')` during local dev — misconfiguration allows IP spoofing. It's a deploy-day concern only (also required then so rate limiters see real client IPs behind a reverse proxy).
 - **Secrets hygiene:** `.env` (DATABASE_URL, JWT_SECRET, JWT_EXPIRES_IN) stays gitignored; **secrets audit passed 06 Dec 2026** and re-verified post-auth (`git ls-files` shows no `.env`). JWT_SECRET is per-machine (48 random bytes hex via `crypto.randomBytes`), never committed; `.env.example` carries placeholders only. Rotate Neon credentials or JWT_SECRET if ever exposed.
 
@@ -370,12 +382,22 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
   - Knex CLI auto-discovery scans up to `/data/data` → EACCES. Fix: explicit `--knexfile` flag (kept in npm scripts).
   - Knex `--esm` flag uses the obsolete `esm` polyfill → crashes on modern Node. Fix: don't use `--esm`; a root-level `.mjs` knexfile works natively (Knex ≥ 2.3).
   - Knexfile must live at repo root (paths resolve relative to it); migrations are plain `.js` files using `export async function up/down`.
-  - Neon scale-to-zero: first query after idle takes ~extra 500ms — expected, not a bug.
+  - **Jest sets `NODE_ENV=test` by default** — every knexfile must define a `test` environment block (mirroring dev) or connection resolution crashes.
+  - **Jest 30.x is incompatible with Node 26 on Termux** (config-validation phantom: jest-circus `runner.js` "not found" while the same file loads cleanly under plain node; internal jest/Node-26 incompatibility). **Pinned jest@29.7.0** — runs clean. Revisit jest 30 only after upstream fix is verified on this stack.
+  - **Quoting in npm scripts:** multiple flags in `NODE_OPTIONS` must be quoted as one value (`cross-env NODE_OPTIONS="--a --b" jest`) or the second flag is silently dropped by the shell. Used for `--experimental-vm-modules --disable-warning=ExperimentalWarning` (the vm-modules flag itself is still required for jest ESM; the disable flag only silences the cosmetic warning).
+  - **Supertest pattern:** split `app.js` (build/export app; `import 'dotenv/config'` as the FIRST import, before any module that reads env at import time) from `index.js` (listen + socket.io). Tests import the app port-free.
+  - **Hook timeouts:** jest's default hook/test timeout is 5s; DB-touching hooks (especially Neon cold starts) get explicit 20s timeouts as the hook's third argument.
+  - **Test data namespace:** tests register `__uw_*` character names only; suite sweeps `__uw_%` in `beforeAll`/`afterAll` (20s budgets), so no code path can mint a player-grabbable test name.
+  - **Audit posture:** dev-dependency advisories (jest→glob, nodemon→minimatch) are tracked but never chased via forced downgrades (a suggested "fix" installing jest@25 is rejected outright). Runtime-dependency advisories are fixed by **forward version bumps or targeted overrides** — e.g. the client's high-severity `ws` finding (GHSA-37g9-w4hg-h9qr) was cleared with an `overrides: { "ws": "^8.23.2" }` pin after confirming `socket.io-client` was already current (no newer release carried the fix); never `npm audit fix --force`.
+  - **npm install-scripts allowlist:** modern npm asks before letting packages run postinstall scripts — treat new entries as a security review, not noise. Approved so far: `esbuild` (downloads its platform-native binary; legitimate and required by Vite). Blanket approvals avoided.
+  - **Dependency hygiene:** stray server-lib in the client (`socket.io` alongside `socket.io-client`) was found via `npm ls ws` during audit work and removed (15 packages gone, audit stayed at 0). Periodically sanity-check that each repo's deps match its role.
+  - **Fetch/verification:** GitHub fetch backends have repeatedly served stale content (predating v0.10, v0.11, and commit `872e6bf` in the same project). Trust `git log`/`git grep`/`git ls-files` terminal output over fetched page caches; blob-fetch is a hint at best.
+  - Neon scale-to-zero: first query after idle takes ~extra 500ms (occasionally several seconds on wake) — expected, not a bug; hence the generous hook timeouts.
   - nodemon may need `--legacy-watch` on Android filesystems if reload-on-save fails.
-  - Git workflow note: local builds can outrun pushes — verify remote freshness when auditing (`git status` before pushing, `.env` must never appear staged). Fetch/verification note: GitHub fetch backends have repeatedly served stale content — trust `git log`/`git ls-files` terminal output over fetched page caches.
-  - Jest on ESM: `"test": "cross-env NODE_OPTIONS=--experimental-vm-modules jest"` — cross-platform (Windows + Termux); do NOT call `node_modules/.bin/jest` directly (it's a bash shim, breaks on Windows).
+  - Git workflow note: local builds can outrun pushes — verify remote freshness when auditing (`git status` before pushing, `.env` must never appear staged).
+  - Jest on ESM: `"test": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --disable-warning=ExperimentalWarning\" jest"` — cross-platform (Windows + Termux); do NOT call `node_modules/.bin/jest` directly (it's a bash shim, breaks on Windows).
   - Shell one-liners: PowerShell-compatible only (`curl.exe` not `curl`; `1..15 | ForEach-Object { ... }`).
-  - New-machine bootstrap: clone → `npm install` → recreate `.env` from `.env.example` (DATABASE_URL from Neon console, fresh JWT_SECRET via crypto.randomBytes) → `git check-ignore .env` → smoke test `/health` + `/users`.
+  - New-machine bootstrap: clone → `npm install` → recreate `.env` from `.env.example` (DATABASE_URL from Neon console, fresh JWT_SECRET via crypto.randomBytes) → `git check-ignore .env` → smoke test `/health` + `/users` + `npm test`.
 
 ---
 
@@ -391,7 +413,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 
 | Phase | Deliverable | Exit criteria |
 |-------|-------------|---------------|
-| **M1 — Foundation** | DB schema + connection (**done**), auth/JWT (**server done, smoke-tested**), .env config (**done**), React router + API client, health-checked API (**done**), CI | Deployable skeleton; login/logout works |
+| **M1 — Foundation** | DB schema + connection (**done**), auth/JWT (**done, tested**), .env config (**done**), React router + API client, health-checked API (**done**), CI | Deployable skeleton; login/logout works |
 | **M2 — Core loop** | `zones` table + seeds, **event roller** (weighted single roll per §3.5), loot drops, inventory, equip, leveling/stats | A player can farm and gear up end-to-end |
 | **M3 — Combat** | Turn-based battle engine, 4 enemy templates, item use, flee/death | Battles are winnable, losable, and logged |
 | **M4 — World** | 3 zone tiers, travel gating, zone flavor text pools, **tile-travel quests** (§3.5) | Meaningful progression for ~5 hours of play |
@@ -399,7 +421,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 | **M6 — Social** | Crews, persisted/authenticated chat, player encounters (wave/trade/message per §3.5), first leaderboard | Friends can group up and compete |
 | **M7 — Polish & beta** | Arena PvP, tutorials, achievements, moderation, balance pass | Public beta with retention instrumentation |
 
-*Note: basic socket chat shipped early (both repos) — M6 now focuses on chat persistence, authentication, and channel structure rather than building from scratch.*
+*Note: basic socket chat shipped early (both repos) — M6 now focuses on chat persistence, authentication, and channel structure rather than building from scratch. Chat is temporarily dark pending the client auth flow (§7).*
 
 ---
 
@@ -413,11 +435,15 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 - [ ] Data privacy/GDPR baseline for account emails.
 - [ ] Admin/moderation tooling scope for beta.
 - [ ] Email-or-name login: current login is by `character_name` only — decide whether email should also work as a login handle (trivial change) before beta.
+- [ ] Revisit jest 30 once upstream confirms Node 26 compatibility on this stack (pinned 29.7.0 meanwhile).
 - [x] ~~Module system: CommonJS or ESM?~~ **Decision: ESM. Done — verified in repo.**
 - [x] ~~Database: local Postgres impossible on Termux; MongoDB considered for free tier.~~ **Decision: Neon (free serverless Postgres) + Knex. Live and smoke-tested.**
 - [x] ~~Users schema finalization~~ **Done — real schema implemented and audited; see §9.4.** Future migrations extend it.
 - [x] ~~Zone system design~~ **Done — §3.5: data-driven zones, weighted single roll, capability gating, real-player-only encounters with text/loot fallback, tile-travel quests, typed salvage.**
 - [x] ~~Auth/JWT approach~~ **Done — JWT access-only tokens (jsonwebtoken), bcryptjs cost 12, env-driven `JWT_EXPIRES_IN` (default 7d), per-route auth limiters, timing-equalized login. Client stores Bearer token in `localStorage`; refresh tokens + revocation deferred to the socket.io auth pass. See §9.1, §9.5.**
+- [x] ~~Reserved test namespace~~ **Done — `__` reserved for infrastructure, `__uw_*` exempt only under NODE_ENV=test (fail-closed); 10-test auth suite green. See §9.5, §9.6.**
+- [x] ~~Full Jest auth suite~~ **Done — 10 tests incl. reservation-rejection test; `__uw_%` sweeps; 20s hook budgets.**
+- [x] ~~Remove stray `socket.io` server-lib dependency from the client package~~ **Done — removed via npm rm (15 packages); audit stayed at 0. See §9.2, §9.6.**
 - [ ] Repo layout: flat with directories (`routes/`, `db/`, ...) — working well so far; workspace packages revisit if game-core isolation is needed (M2).
 
 **Build queue (current):**
@@ -429,9 +455,11 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 6. ~~Rate limiting~~ ✅
 7. ~~Test runner (jest + cross-env)~~ ✅
 8. ~~Auth/JWT~~ ✅ (v0.11 — smoke-tested: register → token → `/users/me` → login positive/negative)
-9. **Client M1 gaps** ← next build session: router, API client + JWT handling (token → `localStorage`), Vite `/api` proxy, store slices
-10. M2: `zones` table + seeds, event roller, loot, inventory, leveling
-11. Parked (low effort): full Jest auth suite (register→login→me happy path + negatives), delete `smoketest` row from Neon
+9. ~~Full Jest auth suite~~ ✅ (v0.12 — 10 tests green)
+10. ~~Reserved name namespace~~ ✅ (v0.12 — fail-closed design, tested)
+11. ~~Delete `smoketest` row from Neon~~ ✅
+12. **Client M1 gaps** ← next build session: router, API client + JWT handling (token → `localStorage`), Vite `/api` proxy, store slices — then restore authenticated chat (§7)
+13. Then M2: `zones` table + seeds, event roller, loot, inventory, leveling
 
 ---
 
@@ -458,6 +486,7 @@ Style/tone to honor: dark comedy with teeth (§3) — the art should smirk witho
 - **Crew** — the game's guild/player-clan entity.
 - **Sink** — mechanic that removes currency from the economy (repairs, taxes).
 - **Salvage** — typed crafting resource obtained from salvage-opportunity encounters (§3.5).
+- **Test namespace** — the `__uw_*` character-name family reserved for automated tests (§9.5); never player-claimable.
 
 ## Appendix B — Changelog
 
@@ -472,3 +501,4 @@ Style/tone to honor: dark comedy with teeth (§3) — the art should smirk witho
 - **0.9** — New §13 Art & Visual Assets TODO (logo, banner, zombie avatar + size research, style/color/production-route decisions). Build queue formalized in §12: gitignore hardening → GitHub secret scanning → auth/JWT. Client tree updated with `Header.jsx` + wired Provider. GDD migrated to a public supporting-docs repo (`undead-world-docs`) as its canonical home; this file is now version-controlled and readable directly from GitHub.
 - **0.10** — Infrastructure mini-batch closed out after verification via `git ls-files`: `.env.example`, client gitignore hardening, secret scanning + push protection (all repos), `/health` endpoint (DB ping), helmet, global rate limiting (100 req/15 min via express-rate-limit), jest test runner (`cross-env NODE_OPTIONS=--experimental-vm-modules jest`, sanity test in `__tests__/`). §9.1/§9.3/§9.5/§9.6 updated to reflect live state (incl. rate-limit tiers plan, trust-proxy warning, Windows/Termux dual-environment notes, new-machine bootstrap recipe). §12 build queue items 1–7 marked done; **auth/JWT is the sole remaining M1 server item**. Project instructions updated separately in Lumo Project settings.
 - **0.11** — **Auth/JWT milestone complete** (API commit `1ead1bc`, docs verified via `git log` after repeated stale fetches — lesson added to §9.6). Implemented: `middleware/auth.js` (`signToken` + `requireAuth`), `routes/auth.js` (`POST /auth/register` with validation + 409 unique-violation mapping; `POST /auth/login`), protected `GET /users/me` (explicit safe-column select, no `password_hash` leakage). Stack decisions: bcryptjs cost 12 (pure JS — Termux/Windows-safe; OWASP-comfortable), jsonwebtoken access-only tokens, env-driven `JWT_EXPIRES_IN` (default 7d; tests can shorten), login by `character_name`. Enumeration defenses: dedicated auth limiters (login 10/15 min, register 20/hr) atop global limiter; dummy-hash timing equalization; uniform `Invalid credentials` error. Client session model: Bearer token in `localStorage` for same-machine stay-logged-in (XSS tradeoff accepted at M1); refresh/revocation deferred to socket.io auth pass. §9.1/§9.3/§9.4/§9.5 updated; deps gained jsonwebtoken, bcryptjs, supertest. M1 server-side checklist fully complete; build queue head moves to client M1 gaps. Parked: full Jest auth suite, delete `smoketest` row from Neon.
+- **0.12** — **Test-hardening batch.** Jest pinned to **29.7.0** after jest 30.5.2 failed config validation on Node 26/Termux (phantom "runner.js not found"; file loads cleanly under plain node — internal jest/Node-26 incompatibility; revisit only after upstream fix confirmed). Knexfile gained a `test` environment block (jest sets NODE_ENV=test by default; missing key crashed connection resolution). Test script silence hack: quoted NODE_OPTIONS with `--disable-warning=ExperimentalWarning` (vm-modules flag itself still required for jest ESM). **App/index split:** `app.js` builds/exports the Express app (dotenv imported FIRST, before middleware's import-time JWT_SECRET check), `index.js` owns listen + socket.io — enables supertest to import the app port-free. Jest hook timeouts raised to 20s (Neon scale-to-zero cold start exceeded the default 5s on hooks). **Reserved name namespace:** `__` prefix blocked for players; `__uw_*` exempt ONLY when NODE_ENV=test (fail-closed — prod can only open the door by misconfiguration); full register/login/me suite at **10 tests** including a reservation-rejection test; `beforeAll`/`afterAll` sweep `__uw_%` with 20s budgets. **Security/audit triage:** jest/nodemon glob/minimatch findings identified as dev-dep noise (rejected jest@25 "fix"); client high-severity `ws` finding (GHSA-37g9-w4hg-h9qr) **cleared via pinned `ws` override (^8.23.2)** after confirming socket.io-client was already current — client `npm audit` now reports **0 vulnerabilities**; client `.gitignore` gained `.env.*` (mode-file coverage); smoketest row deleted from Neon. **Client dependency hygiene:** stray `socket.io` server-lib removed (15 packages; audit held at 0); npm install-scripts allowlist introduced with `esbuild` approved deliberately (supply-chain review, §9.6). **Chat status:** temporarily dark — anonymous chat has no entry point post-auth until the client provides login/JWT (§7, §9.5); restoration is part of client M1. §9.1/§9.2/§9.3/§9.4/§9.5/§9.6/§12 updated; M1 server checklist finalized as fully complete + test-covered.
