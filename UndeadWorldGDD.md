@@ -1,10 +1,10 @@
 # Game Design Document — *Undead World*
 
-**Version:** 0.12
+**Version:** 0.13
 **Genre:** Text-based MMORPG (browser, PVE/PVP hybrid, progression-driven)
 **Inspiration:** SimpleMMO
 **Tech Stack:** JavaScript — Node.js + Express backend, React frontend
-**Status:** Pre-production (M1 server-side complete and test-covered; remaining M1 items are client-side)
+**Status:** Pre-production (M1 nearly complete — client auth live end-to-end; remaining M1: route guarding, landing decision, authenticated chat, CI)
 
 ## Repositories & Infrastructure
 
@@ -12,6 +12,7 @@
 - **Server (backend/API):** https://github.com/eric138/undead-world-api
 - **Supporting docs:** https://github.com/eric138/undead-world-docs *(this file)*
 - **Database (Neon Postgres, dev):** https://console.neon.tech/app/org-broad-river-11770585/projects
+- **Production domain (owned, unused):** undeadworld.io
 - **Dev environments:** Termux on Android (primary) + Windows desktop — Node 26, ESM everywhere
 
 ---
@@ -229,7 +230,7 @@ Modeled on SimpleMMO's battle flow:
                                                                 ⇄ [Redis: sessions, cooldowns, cache — later]
 ```
 
-- **Frontend:** React 19 + Vite, plain JavaScript (ES Modules). **Material UI (MUI)** for components/styling. **Redux Toolkit** for state management. **socket.io-client** for realtime (chat currently dark pending client auth — see §7).
+- **Frontend:** React 19 + Vite, plain JavaScript (ES Modules). **Material UI (MUI) 9** — `slotProps` API always (legacy `InputProps` is removed and silently ignored; lesson §9.6). **Redux Toolkit** for state management. **react-router-dom 7** for routing. **socket.io-client** for realtime (chat currently dark pending client auth — see §7).
 - **Backend:** Node.js + Express **5** + socket.io, **ESM** (`"type": "module"`). **helmet** security headers and **express-rate-limit** (global 100 req/15 min per IP, plus dedicated auth limiters per §9.5) active. CORS configured for the Vite dev origin (localhost:5173). **Auth is LIVE:** JWT access tokens via `jsonwebtoken`, hashing via `bcryptjs` (cost 12). Endpoints: `POST /auth/register`, `POST /auth/login`, protected `GET /users/me`. Token expiry is env-driven (`JWT_EXPIRES_IN`, default `7d`); refresh tokens and revocation deferred to the socket.io auth pass. Client session model: Bearer token in `localStorage` (stay-logged-in on same machine; XSS tradeoff accepted at M1).
 - **App structure:** `app.js` builds and exports the Express app (helmet, CORS, `express.json`, route mounts; `import 'dotenv/config'` as the **first** import so import-time env checks pass); `index.js` is entry-only: create HTTP server, attach socket.io, listen. Supertest imports `app.js` port-free for tests.
 - **Database: LIVE.** **Neon PostgreSQL** (serverless, free tier, scale-to-zero) accessed via **Knex** (`pg` driver, pooled connection string from `.env`). Chosen over MongoDB for relational fit with GDD data models; free cloud tier removed the local-hosting blocker.
@@ -243,21 +244,50 @@ Modeled on SimpleMMO's battle flow:
 undead-world-client/
 ├── public/
 ├── src/
+│   ├── api/
+│   │   └── client.js          # token lifecycle (localStorage key uw_token), bearer auth,
+│   │                          # normalized errors (err.status + server message), endpoint wrappers
 │   ├── components/
-│   │   └── Header.jsx        # MUI AppBar + menu
+│   │   └── Header.jsx         # MUI AppBar; wordmark is RouterLink to / (default MUI styling)
 │   ├── store/
-│   │   └── store.js          # Redux Toolkit configureStore, no slices yet
-│   ├── App.jsx
-│   └── main.jsx              # Provider wired
+│   │   ├── store.js           # configureStore with auth reducer
+│   │   └── authSlice.js       # registerUser/loginUser/fetchMe thunks (own setToken),
+│   │                          # logout/clearError reducers, isAuthenticated derived at boot
+│   ├── theme.js               # dark post-apocalyptic MUI theme (blood-red primary,
+│   │                          # toxic-green secondary, near-black backgrounds)
+│   ├── views/                 # naming convention: *View (NOT *Page)
+│   │   ├── HomeView.jsx       # auth-aware: greeting + logout when in, intro + auth CTAs when out
+│   │   ├── LoginView.jsx      # controlled form → loginUser thunk → navigate('/');
+│   │   │                      # error Alert (server strings); spinner-in-button;
+│   │   │                      # password visibility toggle (crimson eye, slotProps.input)
+│   │   └── RegisterView.jsx   # 3-field form → registerUser thunk; same patterns + helperTexts
+│   ├── App.jsx                # routes /, /login, /register; boot hydration effect:
+│   │                          # token && !user → dispatch(fetchMe()) — restores session,
+│   │                          # cleanly demotes stale/expired tokens to logged-out
+│   └── main.jsx               # BrowserRouter > ThemeProvider > CssBaseline > Provider > App
 ├── eslint.config.js
 ├── index.html
-├── package.json              # React 19, MUI, socket.io-client, Redux Toolkit;
-│                             # ws override ^8.23.2 (security); .env.* gitignored;
-│                             # NO socket.io server-lib (removed, audit 0 vulns)
-└── vite.config.js            # react plugin only — needs /api proxy for dev
+├── package.json               # React 19, MUI 9 + icons, react-router-dom 7, socket.io-client,
+│                              # Redux Toolkit; ws override ^8.23.2 (security); .env.* gitignored;
+│                              # NO socket.io server-lib (removed, audit 0 vulns)
+└── vite.config.js             # react plugin + /api proxy → http://localhost:3000
+                               # (rewrite strips /api, changeOrigin; proven live)
 ```
 
-**Known client gaps (remaining for M1):** no router, no API client wrapper/JWT handling, no Vite `/api` dev proxy, no env config, empty store slices.
+**Client M1 status:**
+- [x] Router skeleton (react-router-dom 7.18.7; three routes)
+- [x] Vite `/api` dev proxy (same-origin API access, no CORS in dev)
+- [x] API client module (token lifecycle, bearer auth, normalized errors)
+- [x] `authSlice` (thunks own token ceremony; register=login; boot-derived isAuthenticated)
+- [x] Dark MUI theme (blood-red/toxic-green; CssBaseline)
+- [x] Header wordmark → home via RouterLink
+- [x] LoginView + RegisterView (dispatch + fulfilled.match + navigate; error Alerts; spinner buttons; eye toggle)
+- [x] Session hydration at boot (`fetchMe` on token) — close-tab/reopen stays logged in with name
+- [x] Dependency hygiene (ws override, stray server-lib removed, audit 0 vulns, install-scripts allowlist)
+- [ ] **RequireAuth route guard** (bounce logged-out from protected routes; optionally bounce logged-in from /login,/register)
+- [ ] **Post-auth landing decision** (currently `/`; real answer when Home becomes game hub in M2)
+- [ ] **Authenticated chat restoration** (socket JWT binding — §9.5)
+- [ ] **CI** (last unchecked M1 cell)
 
 ### 9.3 API repo structure (current, from https://github.com/eric138/undead-world-api)
 
@@ -296,9 +326,7 @@ undead-world-api/
 ```
 
 **M1 server status: ALL ITEMS COMPLETE** (auth/JWT done and smoke-tested, v0.11; test-hardening batch, v0.12):
-- [x] ESM conversion (done, verified)
-- [x] `.env` + PORT config (dotenv)
-- [x] Neon Postgres provisioned + Knex connected
+- [x] ESM conversion, `.env` + PORT config, Neon + Knex connected
 - [x] First migration (`users` table) applied; `/users` endpoint returns live data
 - [x] Secrets audit passed (no credentials in repo); `.env.example` committed
 - [x] Client `.gitignore` hardening: `.env` / `.env.*` entries added
@@ -309,8 +337,6 @@ undead-world-api/
 - [x] Test runner (jest + cross-env) wired; **auth suite: 10 tests, all green**
 - [x] Auth/JWT: register, login, protected route, bcrypt — smoke-tested (register → token → `/users/me` 200 → login ok / wrong-password 401)
 - [x] Reserved name namespace: `__` blocked, `__uw_*` exempt only under NODE_ENV=test (fail-closed)
-
-Remaining M1 work is client-side (§9.2 gaps). Server-side parked/deferred: none.
 
 ### 9.4 Canonical `users` schema (implemented, migration 20261206044747)
 
@@ -388,10 +414,12 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
   - **Supertest pattern:** split `app.js` (build/export app; `import 'dotenv/config'` as the FIRST import, before any module that reads env at import time) from `index.js` (listen + socket.io). Tests import the app port-free.
   - **Hook timeouts:** jest's default hook/test timeout is 5s; DB-touching hooks (especially Neon cold starts) get explicit 20s timeouts as the hook's third argument.
   - **Test data namespace:** tests register `__uw_*` character names only; suite sweeps `__uw_%` in `beforeAll`/`afterAll` (20s budgets), so no code path can mint a player-grabbable test name.
+  - **MUI 9 API:** legacy `InputProps` on TextField is REMOVED (silently ignored — renders nothing, no error). Always use `slotProps.input` (e.g. for endAdornment/password-toggle). MUI icons import from `@mui/icons-material`, never from `@mui/material`.
+  - **Vite cache:** after an import-resolution error, Vite's dependency optimizer (node_modules/.vite) can serve stale modules — nuke `node_modules/.vite` + hard reload when a fixed import still misbehaves.
   - **Audit posture:** dev-dependency advisories (jest→glob, nodemon→minimatch) are tracked but never chased via forced downgrades (a suggested "fix" installing jest@25 is rejected outright). Runtime-dependency advisories are fixed by **forward version bumps or targeted overrides** — e.g. the client's high-severity `ws` finding (GHSA-37g9-w4hg-h9qr) was cleared with an `overrides: { "ws": "^8.23.2" }` pin after confirming `socket.io-client` was already current (no newer release carried the fix); never `npm audit fix --force`.
   - **npm install-scripts allowlist:** modern npm asks before letting packages run postinstall scripts — treat new entries as a security review, not noise. Approved so far: `esbuild` (downloads its platform-native binary; legitimate and required by Vite). Blanket approvals avoided.
   - **Dependency hygiene:** stray server-lib in the client (`socket.io` alongside `socket.io-client`) was found via `npm ls ws` during audit work and removed (15 packages gone, audit stayed at 0). Periodically sanity-check that each repo's deps match its role.
-  - **Fetch/verification:** GitHub fetch backends have repeatedly served stale content (predating v0.10, v0.11, and commit `872e6bf` in the same project). Trust `git log`/`git grep`/`git ls-files` terminal output over fetched page caches; blob-fetch is a hint at best.
+  - **Fetch/verification:** GitHub fetch backends have repeatedly served stale content (predating v0.10, v0.11, commit `872e6bf`, and even cache-busted URLs later in the same project). Trust `git log`/`git grep`/`git ls-files` terminal output and LycanEric's direct file pastes over fetched page caches; blob-fetch is a hint at best.
   - Neon scale-to-zero: first query after idle takes ~extra 500ms (occasionally several seconds on wake) — expected, not a bug; hence the generous hook timeouts.
   - nodemon may need `--legacy-watch` on Android filesystems if reload-on-save fails.
   - Git workflow note: local builds can outrun pushes — verify remote freshness when auditing (`git status` before pushing, `.env` must never appear staged).
@@ -413,7 +441,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 
 | Phase | Deliverable | Exit criteria |
 |-------|-------------|---------------|
-| **M1 — Foundation** | DB schema + connection (**done**), auth/JWT (**done, tested**), .env config (**done**), React router + API client, health-checked API (**done**), CI | Deployable skeleton; login/logout works |
+| **M1 — Foundation** | DB schema + connection (**done**), auth/JWT (**done, tested**), .env config (**done**), React router + API client (**done**), health-checked API (**done**), CI | Deployable skeleton; login/logout works |
 | **M2 — Core loop** | `zones` table + seeds, **event roller** (weighted single roll per §3.5), loot drops, inventory, equip, leveling/stats | A player can farm and gear up end-to-end |
 | **M3 — Combat** | Turn-based battle engine, 4 enemy templates, item use, flee/death | Battles are winnable, losable, and logged |
 | **M4 — World** | 3 zone tiers, travel gating, zone flavor text pools, **tile-travel quests** (§3.5) | Meaningful progression for ~5 hours of play |
@@ -421,7 +449,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 | **M6 — Social** | Crews, persisted/authenticated chat, player encounters (wave/trade/message per §3.5), first leaderboard | Friends can group up and compete |
 | **M7 — Polish & beta** | Arena PvP, tutorials, achievements, moderation, balance pass | Public beta with retention instrumentation |
 
-*Note: basic socket chat shipped early (both repos) — M6 now focuses on chat persistence, authentication, and channel structure rather than building from scratch. Chat is temporarily dark pending the client auth flow (§7).*
+*Note: basic socket chat shipped early (both repos) — M6 now focuses on chat persistence, authentication, and channel structure rather than building from scratch. Chat is temporarily dark pending the client auth flow (§7); the auth flow now exists (M1 client) — binding chat to it is the remaining work.*
 
 ---
 
@@ -430,7 +458,8 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 - [ ] Energy/cooldown numbers: how many actions per hour is the target? *(live schema starts at 10/max 10 — tune)*
 - [ ] Starting stats default to 1 (live schema) vs. original draft's 5 — confirm intended starting build before M2.
 - [ ] PvP at launch: arena only, or open-world flagging later?
-- [ ] Currency name & full naming pass ("SCAVENGE" verb, zone names, outpost name are all placeholders — `'wilderness camp'` is the first real zone name).
+- [ ] Currency name & full naming pass ("SCAVENGE" verb, zone names, outpost name are all placeholders — `'wilderness camp'` is the first real zone name). **Partially resolved:** game name "Undead World" confirmed; production domain **undeadworld.io** owned.
+- [ ] Apex vs www as canonical domain at deploy time (redirect the other).
 - [ ] Single shard vs. sharded worlds for launch.
 - [ ] Data privacy/GDPR baseline for account emails.
 - [ ] Admin/moderation tooling scope for beta.
@@ -444,6 +473,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 - [x] ~~Reserved test namespace~~ **Done — `__` reserved for infrastructure, `__uw_*` exempt only under NODE_ENV=test (fail-closed); 10-test auth suite green. See §9.5, §9.6.**
 - [x] ~~Full Jest auth suite~~ **Done — 10 tests incl. reservation-rejection test; `__uw_%` sweeps; 20s hook budgets.**
 - [x] ~~Remove stray `socket.io` server-lib dependency from the client package~~ **Done — removed via npm rm (15 packages); audit stayed at 0. See §9.2, §9.6.**
+- [x] ~~Client auth UI~~ **Done — LoginView/RegisterView with dispatch thunks, error Alerts, password visibility toggle; session hydration via boot fetchMe; auth-aware HomeView with logout. End-to-end browser auth proven (register→greeting→logout→login→survives browser restart).**
 - [ ] Repo layout: flat with directories (`routes/`, `db/`, ...) — working well so far; workspace packages revisit if game-core isolation is needed (M2).
 
 **Build queue (current):**
@@ -458,7 +488,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 9. ~~Full Jest auth suite~~ ✅ (v0.12 — 10 tests green)
 10. ~~Reserved name namespace~~ ✅ (v0.12 — fail-closed design, tested)
 11. ~~Delete `smoketest` row from Neon~~ ✅
-12. **Client M1 gaps** ← next build session: router, API client + JWT handling (token → `localStorage`), Vite `/api` proxy, store slices — then restore authenticated chat (§7)
+12. **Client M1 remaining** ← next: RequireAuth route guard; post-auth landing decision; authenticated chat restoration (socket JWT binding); CI
 13. Then M2: `zones` table + seeds, event roller, loot, inventory, leveling
 
 ---
@@ -476,6 +506,8 @@ Style/tone to honor: dark comedy with teeth (§3) — the art should smirk witho
 - [ ] Style: pixel art / comic / painterly / flat vector — must harmonize with the dark-comedy tone.
 - [ ] Color mood: sickly greens/grays with red accents (genre default) vs. something more playful.
 - [ ] Production route: self-made / commissioned / AI-assisted — each has different pipeline and licensing implications.
+
+*(Client theme note: the MUI palette is set — dark post-apocalyptic, blood-red primary #8b0000, toxic-green secondary #4caf50. §13 art should harmonize with this palette.)*
 
 ---
 
@@ -502,3 +534,4 @@ Style/tone to honor: dark comedy with teeth (§3) — the art should smirk witho
 - **0.10** — Infrastructure mini-batch closed out after verification via `git ls-files`: `.env.example`, client gitignore hardening, secret scanning + push protection (all repos), `/health` endpoint (DB ping), helmet, global rate limiting (100 req/15 min via express-rate-limit), jest test runner (`cross-env NODE_OPTIONS=--experimental-vm-modules jest`, sanity test in `__tests__/`). §9.1/§9.3/§9.5/§9.6 updated to reflect live state (incl. rate-limit tiers plan, trust-proxy warning, Windows/Termux dual-environment notes, new-machine bootstrap recipe). §12 build queue items 1–7 marked done; **auth/JWT is the sole remaining M1 server item**. Project instructions updated separately in Lumo Project settings.
 - **0.11** — **Auth/JWT milestone complete** (API commit `1ead1bc`, docs verified via `git log` after repeated stale fetches — lesson added to §9.6). Implemented: `middleware/auth.js` (`signToken` + `requireAuth`), `routes/auth.js` (`POST /auth/register` with validation + 409 unique-violation mapping; `POST /auth/login`), protected `GET /users/me` (explicit safe-column select, no `password_hash` leakage). Stack decisions: bcryptjs cost 12 (pure JS — Termux/Windows-safe; OWASP-comfortable), jsonwebtoken access-only tokens, env-driven `JWT_EXPIRES_IN` (default 7d; tests can shorten), login by `character_name`. Enumeration defenses: dedicated auth limiters (login 10/15 min, register 20/hr) atop global limiter; dummy-hash timing equalization; uniform `Invalid credentials` error. Client session model: Bearer token in `localStorage` for same-machine stay-logged-in (XSS tradeoff accepted at M1); refresh/revocation deferred to socket.io auth pass. §9.1/§9.3/§9.4/§9.5 updated; deps gained jsonwebtoken, bcryptjs, supertest. M1 server-side checklist fully complete; build queue head moves to client M1 gaps. Parked: full Jest auth suite, delete `smoketest` row from Neon.
 - **0.12** — **Test-hardening batch.** Jest pinned to **29.7.0** after jest 30.5.2 failed config validation on Node 26/Termux (phantom "runner.js not found"; file loads cleanly under plain node — internal jest/Node-26 incompatibility; revisit only after upstream fix confirmed). Knexfile gained a `test` environment block (jest sets NODE_ENV=test by default; missing key crashed connection resolution). Test script silence hack: quoted NODE_OPTIONS with `--disable-warning=ExperimentalWarning` (vm-modules flag itself still required for jest ESM). **App/index split:** `app.js` builds/exports the Express app (dotenv imported FIRST, before middleware's import-time JWT_SECRET check), `index.js` owns listen + socket.io — enables supertest to import the app port-free. Jest hook timeouts raised to 20s (Neon scale-to-zero cold start exceeded the default 5s on hooks). **Reserved name namespace:** `__` prefix blocked for players; `__uw_*` exempt ONLY when NODE_ENV=test (fail-closed — prod can only open the door by misconfiguration); full register/login/me suite at **10 tests** including a reservation-rejection test; `beforeAll`/`afterAll` sweep `__uw_%` with 20s budgets. **Security/audit triage:** jest/nodemon glob/minimatch findings identified as dev-dep noise (rejected jest@25 "fix"); client high-severity `ws` finding (GHSA-37g9-w4hg-h9qr) **cleared via pinned `ws` override (^8.23.2)** after confirming socket.io-client was already current — client `npm audit` now reports **0 vulnerabilities**; client `.gitignore` gained `.env.*` (mode-file coverage); smoketest row deleted from Neon. **Client dependency hygiene:** stray `socket.io` server-lib removed (15 packages; audit held at 0); npm install-scripts allowlist introduced with `esbuild` approved deliberately (supply-chain review, §9.6). **Chat status:** temporarily dark — anonymous chat has no entry point post-auth until the client provides login/JWT (§7, §9.5); restoration is part of client M1. §9.1/§9.2/§9.3/§9.4/§9.5/§9.6/§12 updated; M1 server checklist finalized as fully complete + test-covered.
+- **0.13** — **Client auth UI complete (end-to-end browser auth proven).** Naming convention settled: views use `*View` in `src/views/` (HomeView/LoginView/RegisterView — LycanEric preference; recorded in project instructions). New `src/theme.js`: dark post-apocalyptic MUI 9 theme (blood-red primary #8b0000, toxic-green secondary #4caf50, near-black surfaces; CssBaseline; border-radius 4). Header wordmark links home via `component={RouterLink}`. **LoginView/RegisterView** built: controlled forms → dispatch thunks → `fulfilled.match` + navigate('/'); server error strings rendered in themed Alerts; spinner-in-submit-button (double-submit guard); helperTexts mirror server validation; password visibility toggles (MUI icons from `@mui/icons-material` — NOT @mui/material; crimson `primary.main` eye). **Session hydration:** App.jsx boot effect dispatches `fetchMe` when token exists but user is null — close-tab/reopen keeps the player logged in *with* name; expired/tampered tokens cleanly demote to logged-out (client.js auto-clears on 401; slice syncs). **MUI 9 lesson:** legacy `InputProps` silently ignored — `slotProps.input` is the only channel (§9.6). **Vite cache lesson:** stale optimizer state after import errors — nuke `node_modules/.vite` (§9.6). **Domain:** undeadworld.io owned (prod URL recorded in header; apex-vs-www question added to §12). §7 chat-dark status clarified (auth flow now exists; socket-JWT binding is the remaining step). §9.2 rewritten as client M1 status board (8 done / 4 remaining: route guard, landing decision, authenticated chat, CI). §11 M1 updated. §12 client-auth question closed; build queue updated. Project instructions updated in Lumo Project settings (fetch protocol, View-naming, MUI 9, jest pin, queues).
