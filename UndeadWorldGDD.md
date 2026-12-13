@@ -54,7 +54,7 @@ The heartbeat of the game is the **event loop**, modeled on SimpleMMO's "travel"
 
 ## 3. Setting & World
 
-**Premise:** Some time ago, a lab experiment went horribly wrong causing the dead to walk the earth. Society collapsed, survivors holed up in fortified camps around the nation, while the infected roam everywhere in between. You're one of the "lucky" ones — a survivor in a Wilderness Camp, scraping by one scavenging run at a time.
+**Premise:** Some time ago, a lab experiment went horribly wrong, creating an uncontrollable virus, causing the dead to walk the earth. State governments and pharma companies all promised solutions but a solution never arrived. Society collapsed, survivors holed up in fortified camps around the nation, while the infected roam everywhere in between. You're one of the "lucky" ones — a survivor in a Wilderness Camp, scraping by one scavenging run at a time.
 
 **Player start:** Players begin at **Wilderness Camp** with nothing. First 30 minutes: tutorial scavenging in the safe outskirts, first zombie kill, first gear drop, first level.
 
