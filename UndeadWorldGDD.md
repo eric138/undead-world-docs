@@ -1,10 +1,10 @@
 # Game Design Document — *Undead World*
 
-**Version:** 0.15
+**Version:** 0.16
 **Genre:** Text-based MMORPG (browser, PVE/PVP hybrid, progression-driven)
 **Inspiration:** SimpleMMO
 **Tech Stack:** JavaScript — Node.js + Express backend, React frontend
-**Status:** Pre-production (M1 COMPLETE — all twelve cells; CI green on both repos; next: M2 planning)
+**Status:** Pre-production (M1 COMPLETE — all twelve cells; CI green on both repos; v0.16 design cut: paths & walk engine, card content model, combat v2, social economy — M2 build begins)
 
 ## Repositories & Infrastructure
 
@@ -32,17 +32,14 @@ A text-driven zombie apocalypse MMORPG where players survive, fight, loot, and l
 
 ## 2. Core Gameplay Loop
 
-The heartbeat of the game is the **event loop**, modeled on SimpleMMO's "travel" mechanic:
+The heartbeat of the game is the **walk** — every activity is a trip along a **path** of event cards. The player experiences the walk as it resolves; the path itself is generated hidden (§3.7):
 
-1. Player clicks **SCAVENGE** (or similar action button).
-2. Server rolls a random event based on zone danger level and player state:
-   - **Combat encounter** — zombie attack → turn-based battle screen
-   - **Loot discovery** — item found (gear, consumables, currency, junk)
-   - **Environment event** — flavor text, small stat/faction XP, minor hazard
-   - **Rare event** — elite zombie, cache, trader, quest hook
-3. Player resolves the event (fight, flee, equip, ignore).
-4. Cooldown prevents infinite spam (stamina/energy system).
-5. Repeat. Loot → gear up → push deeper into harder zones → repeat.
+1. Player starts a trip: **Salvage Trip**, **Hunt-Gather**, or **quest travel** (quest-tile journeys, §8).
+2. Server generates a **hidden card path** — a sequence of event cards drawn from the zone's decks via rarity-weighted selection (§3.5, §3.6). The player never sees which cards are coming.
+3. Each step of the walk resolves one card — combat, flavor (text or loot), resource node, player encounter, entrance, etc. (§3.6). Every card costs both **energy** and **thirst** (§3.7).
+4. A trip ends at its **destination payoff** — the terminal card that justified the walk (§3.6, terminal family).
+5. Trips can be aborted mid-walk; extraction economics apply (§3.7). The dual health/energy gate governs what the player can attempt (§3.7).
+6. Repeat. Loot → gear up → push deeper into hostile territory → repeat.
 
 **Secondary loops:**
 
@@ -66,33 +63,37 @@ The heartbeat of the game is the **event loop**, modeled on SimpleMMO's "travel"
 
 ---
 
-## 3.5 Zones System (v1)
+## 3.5 Zones System (v2)
 
-Zones are *places* with personalities, not just a difficulty ladder. Each zone is a data record that parameterizes the event roller (§2) and gates available actions.
+Zones are *places* with personalities, not just a difficulty ladder. In v2, each zone is first a **class** — **Protected** or **Hostile** — and second a **theme manifest**: the data record that composes the zone's card decks (§3.6) and gates available actions.
 
 ### Zone data model
 
 | Attribute | Type | Notes |
 |---|---|---|
 | `name` | string | e.g. "Wilderness Camp" |
+| `class` | enum | **Protected** (safe ground — hubs/camps) or **Hostile** (walk territory — decks active) |
 | `type` | enum | dictates available actions (see capability gating) |
-| `combat_chance` | int % | zombies, bandits |
-| `player_chance` | int % | wave, trade, message |
-| `salvage_chance` | int % | broken-down car, discarded laptop → typed salvage |
-| `text_loot_chance` | int % | flavor text or a random-ish item |
+| `theme_manifest` | data ref | composes the zone's card decks (§3.6 directory families) and sets the biome rarity band used for draws |
 
-Constraint: the four chances sum ≤ 100. The remainder is the "quiet step" (nothing happens).
+**Superseded (v0.16):** the v1 four-chance columns (`combat_chance`, `player_chance`, `salvage_chance`, `text_loot_chance`, and the sum ≤ 100 / quiet-step constraint) are retired — deck composition + card rarity replace the percentage-slider model. Exact deck composition per zone lives in its theme manifest (data, not code).
 
-### Resolution model — weighted single roll
+### Resolution model — deck composition + card rarity
 
-On each SCAVENGE/action, the four chances act as weights; the roller picks **exactly one** outcome (or "nothing happens" for the remainder). Tuning any zone is a data change, zero code. Enemy difficulty within a combat encounter scales off the zone's tier/level data (kept separate from these chances).
+Every step of a walk (§3.7) resolves one card from the zone's composed decks: **eligibility** (biome band matches the theme manifest; `zones` restriction permits) filters the deck, then **rarity-weighted selection** picks one card (§3.6). What a zone feels like is *which decks its manifest composes and how rare each card is* — not percentage sliders. Tuning a zone is a data change, zero code.
+
+Whether a stretch of a path is quiet is now an emergent property of deck composition and rarity, not an explicit "quiet step" value. Draw weight per rarity value: `[OPEN — tuning pass]`.
+
+**Superseded (v0.16):** the v1 weighted-single-roll model no longer applies. Enemy difficulty no longer rides zone tiers either — combat scales off the **player's level** so every zone stays relevant for every player (doctrine, §4.2).
 
 ### Encounter types
 
-- **Combat** — zombies or bandits → §5 battle flow.
-- **Player encounter** — real online players in the same zone only. Enablers: wave, trade, message. **Fallback: if no players are present in the zone, the roll falls back to the text/loot outcome.**
-- **Salvage opportunity** — flavor-framed discovery (broken-down car, discarded laptop, etc.) yielding **typed salvage**: a small set of categories (e.g. Mechanical, Electronic, Chemical, Textile — names tunable) that recipes (§6.3) demand specifically.
-- **Text/Loot** — flavor text or a random-ish item grant.
+- **Combat** — undead, bandits, wild animals, armored undead (combat decks) → §5 battle flow.
+- **Player encounter** — real online players in the same zone only. Enablers: wave, trade, message. **Fallback: if no players are present in the zone, the encounter resolves as a flavor (text/loot) card instead.**
+- **Resource** — flavor-framed discoveries (dropped cell phone, salvage sites) with `uses` / `item_pool` payloads granting named items; **typed salvage** (Mechanical, Electronic, Chemical, Textile) remains the crafting-input spine (§6.3).
+- **Flavor (text/loot)** — atmosphere cards that optionally grant small items.
+- **Entrance** — doors into interiors (buildings, caves) → §3.8.
+- **Terminal** — destination payoff cards ending a walk (§3.7), e.g. bonus salvage on a completed Salvage Trip.
 
 ### Capability gating by zone type
 
@@ -107,14 +108,144 @@ The client renders/hides action buttons based on the zone's type; the server val
 
 ### Quest travel (tiles)
 
-Quests send the player through **X random tiles** until reaching the destination tile(s) — a building. **Each tile rolls the zone's encounter wheel** (dangerous journeys reuse the same roller). On arrival: enter the building (interior event/objective) or return to the zone hub for turn-in. Tile count per quest is quest data, tunable for pacing.
+Quests send the player through **X tiles** to a destination. In v2 the tiles are **hidden card paths** generated and resolved by the walk engine (§3.7) — the quest declares path length and destination; every step draws from the zone's decks exactly like any other walk. On arrival: enter the destination (entrance card + interior per §3.8) or return to the zone hub for turn-in. Path length per quest is quest data, tunable for pacing.
 
 ### Data model ripple (new tables/columns)
 
-- `zones` — the table above (+ tier/level-gating data, flavor-text pool reference).
+- `zones` — the v2 table above (class, type, theme-manifest reference). Flavor content now lives inside the card decks (§3.6), not in zone-level pools.
 - `users.zone` stays a string name → joins to `zones.name` (or migrate to FK later; naming pass pending).
 - Salvage: stored in a `player_salvage` table (one row per type per player) rather than columns on `users` — keeps `users` clean and extends without migrations.
-- Quest system (M4): `quests`, `quest_progress` gain tile-position state (`tiles_remaining` / `current_tile`).
+- Quest system (M4): quests declare destination + path count; live per-walk progress lives in `walk_states` (§3.7, §9) rather than tile counters on quest rows.
+
+---
+
+## 3.6 Card Content Model
+
+**Doctrine:** everything a player meets in the world is an **event card** — a JSON data record in the API repo under `content/cards/`. Decks ARE the repo's directory tree: `world/` (surface travel), `buildings/` + `caves/` (interiors, §3.8), `combat/` (battle starters), `terminal/` (destination payoffs). **Deck membership follows the directory** — the folder name is the list type; the per-card `list_type` field mirrors its directory and is informational, not the source of truth.
+
+Player-facing language rule: cards are never called "cards" in the game UI (Appendix A).
+
+### Rarity bands
+
+Every card carries a rarity value per **biome band** — canonical everywhere (they replace the v1 zone-percentage model, §3.5):
+
+| Band | Territory |
+|---|---|
+| `wilds` | deep wilderness |
+| `rural` | countryside |
+| `suburban` | town edges |
+| `urban` | city cores |
+
+Values: `common` / `uncommon` / `rare` / `very rare`. An **empty string means exclusion** — the card cannot appear in that biome at all (observed: commercial entrances carry `"wilds": ""`). Draw weight per rarity value: `[OPEN — tuning pass]`.
+
+### Card anatomy
+
+Common fields:
+
+- `name` — snake_case, unique within its deck file.
+- `description` — creative prose; authored by LycanEric (the content pipeline never generates it).
+- `event` — one of `combat` / `flavor` / `player_encounter` / `resource` / `entrance`. Terminal cards instead carry `list_type: "terminal"` + an `action`.
+- `rarity` — the four biome bands above.
+- `zones` — array restricting the card to named zones; `[]` = unrestricted within its biome rarity.
+- `button_label` — player-facing action button text (required on interactive cards).
+
+Per-event payloads:
+
+| Event | Payload fields |
+|---|---|
+| `combat` | `family` (undead / bandits / wild_animals / armored_undead), `armored` (bool), `drops`: array of { `item`, `qty` { `min`, `max` } } |
+| `flavor` | optional `grant` { `items`: [{ `item`, `qty` }], `caps` { `min`, `max` }, `bonus`: [{ `type`, `qty` }] } |
+| `player_encounter` | `button_label` (e.g. "Interact") → Interact modal (§7) |
+| `resource` | `uses` { `min`, `max` }, `qty_per_use` { `min`, `max` }, `item_pool` [item names], `base_rewards` { `xp`, `caps` } |
+| `entrance` | `interior` { `type`: building/cave, `style` } → §3.8 |
+| `terminal` | `action` (e.g. `salvage_trip`), `button_label`, `grant` (same shape as flavor grants) |
+
+**Schema wart, flagged for normalization:** grant payloads key base items as `item` but bonus entries as `type`. The validator should enforce one key name before the decks grow.
+
+### Selection — two stages, no repeats
+
+1. **Eligibility** — a card is eligible when its biome rarity band is populated for the zone's manifest band (§3.5) and its `zones` restriction permits the current zone.
+2. **Selection** — among eligible cards in the deck, exactly one is drawn, rarity-weighted.
+3. **No-repeat** — a card already drawn on the current path is not drawn again on that path.
+
+### Canonical cards (all nine live)
+
+| Card | Deck file | Event | Role |
+|---|---|---|---|
+| `clown_near_slide` | combat/undead.json | combat | undead encounter (armored: false); drops: Bonk Bonk, Water, Fabric Scraps |
+| `schitts_away_van` | terminal/destination_salvage.json | terminal | Salvage Trip payoff — bonus salvage + caps grant |
+| `abandoned_campsite_newspaper` | world/flavor_text.json | flavor | atmosphere, no grant |
+| `cloth_on_branch` | world/flavor_loot.json | flavor | small Fabric Scraps grant |
+| `casual_against_tree` | world/player_encounters.json | player_encounter | real-player meet, "Interact" button |
+| `dropped_cell_phone` | world/resources_salvage.json | resource | multi-use salvage node (1–5 uses; pool: Electronic Part, Plastic Piece, Wire; base 1 XP / 10 caps) |
+| `old_zamora_house` | world/entrance_buildings.json | entrance | residential interior (style: house) |
+| `rundown_laundromat` | world/entrance_buildings.json | entrance | commercial interior (style: small business; excluded from wilds) |
+| `curl_up_and_dye` | world/entrance_buildings.json | entrance | commercial interior (style: small business; excluded from wilds) |
+
+Empty placeholder files (combat: armored_undead / bandits / wild_animals; all buildings/ room decks; caves: tunnels / chambers / splits; world: entrance_caves, resources_ingredients) are **reserved deck slots** awaiting authored cards — content backlog, not design gaps.
+
+### Content pipeline & validation
+
+- **Creative ownership:** names, descriptions, item names, and button labels are LycanEric's; sessions provide structure, schema, and placeholders only (Hard Rule 2).
+- **Formatting:** card JSON nests every object multi-line — one key-value pair per line, including short ranges like `{ "min": 1, "max": 5 }`; top-level arrays stay compact with per-object field lines.
+- **Validation rules** (loader / pre-commit): known `event` or terminal `action`; rarity values restricted to the four-value enum or empty string; `qty.min ≤ qty.max` everywhere; `zones` is an array of known zone names; interactive cards require `button_label`; names snake_case + unique per file; grant payload keys consistent (the `item`/ `type` wart above must resolve).
+- Rarity weights, path lengths vs. deck size, and per-zone manifest composition are data-only tuning: `[OPEN — tuning pass]`.
+
+---
+
+## 3.7 Walk Engine
+
+**The walk engine is the pure game-logic module** (§9 — server-authoritative, unit-testable, isolated from Express routes). All trips — Salvage Trip, Hunt-Gather, quest travel (§3.5), and interior exploration (§3.8) — resolve through it. The client renders; it never decides outcomes (§9.5).
+
+### Path generation
+
+- A trip declares a **trip type**, a **destination**, and a **path length** (quest trips: quest data; standard trips: trip-type data). On start, the server generates a **hidden card path** — an ordered sequence of cards drawn from the zone's decks via two-stage rarity-weighted selection with no-repeat (§3.6).
+- **Hidden paths:** the player never sees the path ahead. Progress reveals itself one card at a time; the path itself lives server-side.
+- Path length vs. deck size and per-trip-type lengths: `[OPEN — tuning pass]`.
+
+### Per-step costs
+
+- Every card walked costs both **energy** and **thirst**. Amounts per card, per trip type: `[OPEN — tuning pass]`.
+- **Thirst model (soft cap):** thirst rises as the walk proceeds. Below the soft cap it's a pressure gauge, not a killer; at/above it, effects ramp — walkable but increasingly costly (exact ramp: `[OPEN — tuning pass]`). Quenching uses water items (§6). A hard zero-thirst floor (what happens at absolute max thirst) is **deferred — spec open** (§12).
+- **Dual health/energy gate:** what a player can attempt is gated by **both** health and energy — a walk cannot be started or continued below the gate thresholds (thresholds: `[OPEN — tuning pass]`). Energy regen stays as-is, live (`users.energy` / `energy_updated_at`, §9.4);thirst interaction with regen clocks: `[OPEN — tuning pass]`.
+
+### Abort & extraction economics
+
+- A walk can be **aborted at any step**. Extraction is not free: the player keeps what they've earned so far but pays an extraction cost — `[OPEN — tuning pass]` (leaning: partial-resource-loss + extra thirst, numbers unratified).
+- Quest trips aborted mid-path resume from saved progress rather than restarting the path (see **resume**, below).
+
+### Health state, maiming, and injuries
+
+- **No death (doctrine, §5):** reaching **0 HP does not kill the character.** Instead the 0-HP **maimed flow** fires — the walk ends, consequences land, and the player recovers over time / through treatment. Full maimed-state mechanics (state duration, recovery path, penalties): `[OPEN — spec pass]`.
+- **Injuries** (inflicted in combat, §5): `bleed`, `arm`, `leg`, `armor`. Injuries persist on the character until **treated** via medical crafting (§6). Leg/arm injuries degrade walk and combat ability respectively (magnitudes: `[OPEN — tuning pass]`); bleed drains HP over time; armor injuries degrade the armor piece's protection (armor-% behavior: deferred, §12).
+- Injury odds per combat outcome: `[OPEN — tuning pass]`.
+
+### Persistence & resume
+
+- Active walks are persisted in a `walk_states` table (§9 — player, path, current step, per-step state), so an interrupted session (refresh, disconnect) resumes mid-walk, not from scratch.
+- **Visited-dead rule:** cards/rooms already visited on a walk are dead for that walk — the engine does not redraw them (shared with interiors, §3.8). Whether visited-dead spans *walks* (per-trip only, or daily/session memory) is `[OPEN — spec pass]`.
+
+---
+
+## 3.8 Interiors
+
+Interiors are entered through **entrance cards** (§3.6 payload: `interior { type, style }`). Inside, the walk continues — the same engine (§3.7) runs it; the deck set changes from `world/` to the interior decks.
+
+### Interior templates & pins
+
+- An entrance card **pins** a concrete interior: template (layout structure) + style (residential / commercial, building / cave). The pin binds the run — re-entering the same pinned interior yields the same template, not a fresh roll.
+- **Templates** are composed from the repo's interior deck families: `buildings/` (rooms — attics, basements, bathrooms, bedrooms, foyers, garages, kitchens, pantries, utility rooms; residential and commercial variants per file) and `caves/` (tunnels, chambers, splits).
+- Residential vs commercial is a **deck composition** difference (different room pools + rarities), expressed via the theme manifest — no code change (§3.5).
+
+### Structure: buildings linear, caves branching
+
+- **Buildings are linear** — rooms advance in sequence (front → deep), one card per room, terminal payoff at the end.
+- **Caves branch** — `splits` cards fork the path; the player chooses a branch, unchosen branches are lost for that run. Branch counts / depth budgets per template: `[OPEN — tuning pass]`.
+
+### Unified resume / visited-dead rules
+
+- Interiors share the walk engine's persistence (§3.7): an interrupted interior run **resumes** at the current room; `walk_states` holds the pinned template and step.
+- **Visited-dead applies inside:** rooms/cards already visited in this run don't redraw. Interior run + surrounding walk count as one continuous walk for resume purposes.
 
 ---
 
@@ -135,7 +266,7 @@ Players gain **stat points** on level-up and allocate freely (build variety: tan
 
 - XP from kills, quests, and events.
 - Level curve tuned like SimpleMMO: fast early levels, steep tail.
-- Soft caps per zone tier so players outgrow content gradually.
+- **Level-scaling doctrine (v0.16):** enemies and rewards scale to the *player's level* — **every zone stays relevant for every player**, nothing is ever "outgrown." **Soft caps are removed** (supersedes this v1 line). Scaling formulas for enemy stats (§5) and reward values: `[OPEN — tuning pass]`.
 - Live schema includes `xp_to_level` (current threshold) alongside `xp` — leveling logic updates both on level-up.
 
 ### 4.3 Prestige / Rebirth (stretch)
@@ -151,22 +282,19 @@ Players gain **stat points** on level-up and allocate freely (build variety: tan
 
 ## 5. Combat System (Turn-Based, Text-Driven)
 
-Modeled on SimpleMMO's battle flow:
+**v2 (v0.16)** — turn-based, text-driven, with a deterministic damage core:
 
-1. **Encounter:** server picks enemy (stats scaled to zone + random variance).
-2. **Round resolution:** player picks an action → server resolves both sides → round-by-round text log ("You swing the crowbar — hit! 34 damage. The Runner lunges — you evade.").
-3. **Player actions:**
-   - **Attack** (weapon-dependent: blunt, blade, firearm)
-   - **Heavy attack** (higher damage, stamina cost, telegraphed)
-   - **Block/Parry** (reduces incoming damage; timing-based payoff vs. enemy telegraphs)
-   - **Use item** (medkit, grenade, stim)
-   - **Flee** (success chance vs. AGI + enemy speed; failure = free enemy hit)
-4. **Enemy variety** via stat templates + special abilities:
-   - *Spitter:* ranged, ignores block
-   - *Brute:* high HP, heavy hits, slow
-   - *Runner:* fast, flees-block penalty
-   - *Alpha:* buffs nearby enemies (group encounters, later)
-5. **Death penalty:** brief respawn timer at enclave; small durability loss on gear. Avoid punishing XP loss — keep it friendly, SimpleMMO-style.
+1. **Encounter:** combat cards start battles (§3.6 combat decks). Enemy stats come from per-family stat templates.
+2. **Damage model:** damage = **attacker output − defender DEF — deterministic subtraction, no damage dice.** Variance enters through a **miss chance** (each strike lands or whiffs). Damage formula constants and miss-chance curve vs. AGI: `[OPEN — tuning pass]`.
+3. **Player actions (v2):**
+   - **Attack** — default strike; resolves via the miss chance.
+   - **Power attack** — heavier hit with a cost/penalty (successor to the v1 heavy attack; exact cost `[OPEN — tuning pass]`).
+   - **Heal via equipped items** — in-combat healing draws on items carried on the character, consumed on use (not an abstracted heal-menu).
+4. **Injuries:** combat outcomes can inflict `bleed`, `arm`, `leg`, or `armor` injuries (§3.7) — they persist on the character until medically treated (§6.3). Infliction odds: `[OPEN — tuning pass]`.
+5. **No death:** hitting 0 HP triggers the **maimed flow** (§3.7) — no respawn timers, no XP penalties. (Supersedes the v1 death penalty.)
+6. **Enemy families = the combat decks (§3.6):** `undead`, `bandits`, `wild_animals`, `armored_undead` (the `armored`-flag family). Per-family stat templates are the content backbone: `[OPEN — stat-block authoring]`.
+   **Superseded (v0.16):** the v1 specials (*Spitter* ranged, *Brute* tank, *Runner* speed, *Alpha* group-buffs) are retired as hardcoded enemy types — special abilities return only as authored family data once stat blocks exist.
+7. **v1 actions awaiting v2 rulings:** **block/parry** and **flee** — retained or retired is `[OPEN — spec pass]` with the v2 action set.
 
 ---
 
@@ -182,7 +310,8 @@ Modeled on SimpleMMO's battle flow:
 
 ### 6.2 Inventory
 
-- Grid/list UI, weight or slot cap influenced by STR.
+- **Capacity (v0.16):** on-person inventory ~**2k**; **vault** ~**20k**, accessible in **all Protected-class zones** (§3.5). Capacity measure (weight/slots/units) to pin in the tuning pass: `[OPEN — tuning pass]`.
+- **Stacking:** identical items stack; stack caps and unique-item behavior: `[OPEN — tuning pass]`.
 - Equip, scrap, sell, or trade.
 
 ### 6.3 Crafting & repair
@@ -190,11 +319,13 @@ Modeled on SimpleMMO's battle flow:
 - Craft gear from materials at outpost workbench; recipes unlock by level/WIT.
 - Recipes demand **typed salvage** (see §3.5) in specific quantities.
 - Gear durability decays with use; repair costs currency (materials sink).
+- **Water crafting (new, v0.16):** recipes produce potable water — the thirst-quench supply for the walk engine (§3.7). Recipe set: `[OPEN — tuning pass]`.
+- **Medical crafting (new, v0.16):** recipes produce treatments for the `bleed` / `arm` / `leg` / `armor` injuries (§3.7). Recipe set: `[OPEN — tuning pass]`.
 
 ### 6.4 Economy
 
 - **Currencies:** Caps (main), maybe a premium token deferred to Phase 3.
-- **Player market:** listing/auction house with tax (currency sink).
+- **Player market:** listing/auction house with tax (currency sink). Goods are **collected at the market** — in-person pickup in a market-capable zone, no remote delivery (v0.16). Scope details land with the M5 market spec.
 - **Sinks:** repairs, crafting fees, market tax, consumables.
 - Anti-RMT basics: trade logging, listing caps at launch.
 
@@ -209,7 +340,10 @@ Modeled on SimpleMMO's battle flow:
     - **Flag** — any player can flag any message (`POST /chat/messages/:id/flag`); flags accumulate in `chat_messages.flagged` for admin review. No unflag route yet — admin tooling is M7 scope. Flags are also exempt from chat retention purges (evidence survives the 90-day window).
     - **Block** — personal mute; per-player, unilateral, no permission needed (`user_blocks` table, reason optional, doubles as an admin investigation signal: "who's getting blocked and why"). Client-side enforcement: block list fetched into `blocksSlice`, blocked users' messages filtered from the drawer. Server-side enforcement becomes mandatory when whispers arrive (silent-failure semantics for the blocked sender).
     - **Ban** — account-level access removal, admin-only (`POST /admin/bans`, `requireAdmin` via `ADMIN_UUIDS` env var). Enforcement is three-layered: ban check in `requireAuth` (403 on every authenticated REST call), ban check in the socket handshake middleware, and an immediate live kick of all the banned user's connected sockets via the connection registry. The client socket singleton detects server-initiated disconnects (`io server disconnect`), clears the token, and dumps the user at `/login`. Banned users cannot post anywhere; JWT statelessness means "deactivation" is simulated by query checks rather than token revocation (revisit `token_version`-style revocation only if non-ban logout-everywhere semantics are ever needed).
-- **Player encounters (zone-based):** see §3.5 — real players in the same zone; wave/trade/message; falls back to text/loot when the zone is empty. *(This supersedes "virtual survivor" ideas — the world's player density is whatever it is, honestly.)*
+- **Player encounters (zone-based, v2):** see §3.5 — real online players in the same zone, surfaced through encounter cards (e.g. `casual_against_tree`, §3.6). Encountering a player opens the **Interact modal** (v0.16) offering **proximity actions**: wave, trade, message (the v1 enablers) plus the friend-economy interactions below. Fallback when the zone is empty: flavor text/loot, unchanged. *(Still supersedes "virtual survivor" ideas — the world's player density is whatever it is, honestly.)*
+- **Friend-point economy (v0.16 — structural terms locked in the design session; all numbers `[OPEN — tuning pass]`):** social interactions between two players accrue **friend points**, governed by four mechanics: **caps** (accrual is capped), **decay floor** (holdings decay toward a floor, not to zero), **two-ledger average** (each direction of the relationship is tracked as its own ledger; the relationship score is the average of the two), and **dividends** (standing pays out over time). *[Mechanism glosses are provisional — only the four terms and their labels survived the session freeze; ratify or restate in the v0.17 social spec pass.]*
+- **Social points → cosmetic uses only:** accumulated social standing spends on **cosmetics** (titles, flair, social-status display — never power; aligns with §10 monetization ethics).
+- **Reactions (concept, undeveloped):** lightweight non-verbal reactions to players/messages. Parked at concept stage; spec arrives with the v0.17 social pass.
 - **PvP Arena:** opt-in 1v1 ladder with seasons and rankings; no loot-drop PvP at launch (toxicity control).
 - **Leaderboards:** XP, kills, arena rating, rarest loot.
 - **World events (Phase 3):** server-wide horde invasions — collective kill-goal events with reward tiers. Strong retention driver; ship after core is stable.
@@ -240,7 +374,7 @@ Modeled on SimpleMMO's battle flow:
 - **Backend:** Node.js + Express **5** + socket.io, **ESM** (`"type": "module"`). **helmet** security headers and **express-rate-limit** (global 100 req/15 min per IP, plus dedicated auth limiters per §9.5) active. CORS configured for the Vite dev origin (localhost:5173). **Auth is LIVE:** JWT access tokens via `jsonwebtoken`, hashing via `bcryptjs` (cost 12). Endpoints: `POST /auth/register`, `POST /auth/login`, protected `GET /users/me`. Token expiry is env-driven (`JWT_EXPIRES_IN`, default `7d`); refresh tokens and revocation deferred to the socket.io auth pass. Client session model: Bearer token in `localStorage` (stay-logged-in on same machine; XSS tradeoff accepted at M1).
 - **App structure:** `app.js` builds and exports the Express app (helmet, CORS, `express.json`, route mounts for `/auth`, `/users`, `/health`, `/chat`, `/blocks`, `/admin`; `import 'dotenv/config'` as the **first** import so import-time env checks pass); `index.js` is entry-only: create HTTP server, attach socket.io (CORS for Vite origin), **chat retention sweeper** (90-day daily purge, non-flagged rows only), listen. Supertest imports `app.js` port-free for tests.
 - **Database: LIVE.** **Neon PostgreSQL** (serverless, free tier — 1 GB storage/project, scale-to-zero) accessed via **Knex** (`pg` driver, pooled connection string from `.env`). Chosen over MongoDB for relational fit with GDD data models; free cloud tier removed the local-hosting blocker.
-- **Game logic layer (planned):** pure, unit-testable module (event roller — now fully specced per §3.5 — combat resolver, loot tables) — separate from Express route handlers. Decision pending: keep flat repo with growing directories (`routes/`, `db/`, `middleware/`, `socket/`, `services/`) vs. npm-workspace packages.
+- **Game logic layer (planned; v0.16 doctrine — the walk engine IS the pure module):** the **walk engine** (§3.7) — path generation, two-stage card selection (§3.6), per-step energy+thirst costs, combat resolution (§5), abort/extraction, injuries — is pure, unit-testable game logic, separate from Express route handlers. The v1 "event roller" is subsumed by it (§3.5 supersede note). Decision pending: keep flat repo with growing directories (`routes/`, `db/`, `middleware/`, `socket/`, `services/`) vs. npm-workspace packages (repo-layout question, §12).
 - **Redis:** deferred until energy/cooldowns or battle state exist (M2/M3).
 - **Testing:** jest **pinned to 29.7.0** (jest 30.5.2 fails config validation on Node 26/Termux — see §9.6) via `cross-env NODE_OPTIONS="--experimental-vm-modules --disable-warning=ExperimentalWarning" jest` (cross-platform for Termux + Windows). Suite: sanity test + full auth suite (10 tests total, see §9.3). Broader tests arrive with game-core logic (M2/M3) — chat routes are currently untested (acceptable: proven by probe round-trips and two-browser end-to-end tests; CI live as of v0.15 — chat route tests remain queued).
 
@@ -431,7 +565,7 @@ Design implications to carry into future systems:
 - Combat math (§5) reads `base + bonus` for every stat; gear equipping writes into `*_bonus` columns.
 - Stat allocation spends `stat_points`; starting base stats are 1 (tune later — §12 numbers question applies).
 - `zone` is a string today; when the `zones` table (§3.5) ships, it joins on name — FK migration optional later.
-- Planned tables now include: `zones`, `player_salvage` (§3.5); plus `items`, `player_items`, `battles`, `market_listings`, `guilds`, `guild_members`, `quests`, `quest_progress`, `achievements`, `leaderboard_snapshots`, and the whisper-family chat table (when whispers ship).
+- **Planned tables (v0.16 design pass):** `zones`, `player_salvage` (§3.5); **`walk_states`** — walk engine persistence + resume (§3.7); **zone-presence registry** — who is where, powering real-player encounters (§3.5/§7); storage form (table vs. socket-registry reuse, §9.3's `registry.js` precedent) `[OPEN — spec pass]`; **`cards` + `templates`** — card and interior-template content lives as repo JSON today (§3.6); whether DB tables mirror/cache it for the engine is `[OPEN — spec pass]`; **social/friend-point ledgers** — two per-direction ledgers per relationship (§7); plus `items`, `player_items`, `battles`, `market_listings`, `guilds`, `guild_members`, `quests`, `quest_progress`, `achievements`, `leaderboard_snapshots`, and the whisper-family chat table (when whispers ship).
 
 ### 9.4b Chat & moderation schema (implemented, migration 20261211120000)
 
@@ -510,7 +644,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 | Phase | Deliverable | Exit criteria |
 |-------|-------------|---------------|
 | **M1 — Foundation** | DB schema + connection (**done**), auth/JWT (**done, tested**), .env config (**done**), React router + API client (**done**), health-checked API (**done**), route guard (**done**), landing decision (**done — `/` is the game**), authenticated chat (**done**), CI (**done**) | Deployable skeleton; login/logout works |
-| **M2 — Core loop** | `zones` table + seeds, **event roller** (weighted single roll per §3.5), loot drops, inventory, equip, leveling/stats | A player can farm and gear up end-to-end |
+| **M2 — Core loop (re-scoped v0.16)** | `zones` (v2: class/type/theme manifest) + seeds, **walk engine** (§3.7 — hidden card paths, per-step energy+thirst, abort/extraction), **card loader + decks** (§3.6 + repo `content/cards/` tree), loot grants, inventory (~2k) + vault (~20k), leveling/stats, XP award model (HIGH-PRIORITY open question, §12) | A player can walk, fight, loot, and gear up end-to-end |
 | **M3 — Combat** | Turn-based battle engine, 4 enemy templates, item use, flee/death | Battles are winnable, losable, and logged |
 | **M4 — World** | 3 zone tiers, travel gating, zone flavor text pools, **tile-travel quests** (§3.5) | Meaningful progression for ~5 hours of play |
 | **M5 — Economy** | Crafting (typed salvage consumption), durability/repair, player market, currency sinks | Closed-loop economy; no infinite-money exploits |
@@ -523,6 +657,9 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 
 ## 12. Open Questions / TODO
 
+- [ ] **HIGH-PRIORITY — XP award model (top of the board):** where XP is awarded in the v2 loop (per card walked? per kill? per trip completion? quest turn-in?), amounts, and level-curve interaction. Blocks M2 leveling work; first question for the next chat.
+- [ ] **Universal actions:** the full set of walk-legal player actions available at every step (e.g. quench water, treat injury, abort) — v0.17 spec pass.
+- [ ] **Deferred specs (design queue, v0.17+):** cooking; quest boards; water sources; zero-thirst floor behavior (§3.7); armor-% confirmation (injury vs. armor-piece protection); block/parry + flee in the combat v2 action set (§5); visited-dead span across walks (§3.7); zone-presence registry storage form (§9.4); DB mirroring of card/template content (§9.4).
 - [ ] Energy/cooldown numbers: how many actions per hour is the target? *(live schema starts at 10/max 10 — tune)*
 - [ ] Starting stats default to 1 (live schema) vs. original draft's 5 — confirm intended starting build before M2.
 - [ ] PvP at launch: arena only, or open-world flagging later?
@@ -562,7 +699,7 @@ Development happens on Android via Termux (primary) and a Windows desktop; gotch
 11. ~~Delete `smoketest` row from Neon~~ ✅
 12. ~~Client M1 remaining: RequireAuth guard; landing decision; authenticated chat~~ ✅ (v0.14 — all three shipped)
 13. ~~CI~~ ✅ (v0.15 — both repos green)
-14. **M2 begins:** `zones` table + seeds, event roller (weighted single roll, §3.5), loot, inventory, leveling
+14. **M2 begins (v2 scope):** `zones` (v2) + seeds, walk engine (§3.7), card loader + decks (§3.6), loot, inventory, leveling — XP award model question first (§12)
 
 ---
 
@@ -586,7 +723,15 @@ Style/tone to honor: dark comedy with teeth (§3) — the art should smirk witho
 
 ## Appendix A — Terminology
 
-- **Event roller** — server module that picks a random outcome for a scavenge action (weighted single roll over zone chances, §3.5).
+- **Event roller** — *(superseded term, v1)* the scavenge-action random-outcome picker. Replaced by the walk engine's two-stage card selection (§3.5, §3.6).
+- **Walk** — one trip along a hidden card path, from trip start to destination payoff or abort (§3.7).
+- **Path** — the hidden, ordered sequence of event cards generated for a walk; server-side only, never shown ahead of time (§3.7).
+- **Card (dev-only term)** — JSON event record under the repo's content/cards/ decks (§3.6). **NEVER say "cards" to players** — in UI/copy, the world presents what happens, not the deck machinery.
+- **Biome band** — rarity context for card draws: wilds / rural / suburban / urban; empty rarity value = excluded from that biome (§3.6).
+- **Terminal card** — the destination payoff ending a walk (§3.6, terminal family).
+- **Protected / Hostile** — zone classes (§3.5): Protected = safe ground (hub actions, vault access); Hostile = walk territory with live decks.
+- **Friend points** — relationship accrual between two players, capped, decaying toward a floor, averaged across two per-direction ledgers, paying dividends (§7 — glosses provisional pending the social spec pass).
+- **Maimed** — the 0-HP outcome state; injuries and recovery replace character death (§3.7, §5).
 - **Zone tier** — difficulty band of the world map.
 - **Crew** — the game's guild/player-clan entity.
 - **Sink** — mechanic that removes currency from the economy (repairs, taxes).
@@ -614,3 +759,5 @@ Style/tone to honor: dark comedy with teeth (§3) — the art should smirk witho
 - **0.14** — **Chat restoration + route locking: the biggest single batch yet. Diagnostics phase:** repo recon revealed the socket layer was dead in both repos (server = anonymous echo scaffold; client had zero socket code) — probes rebuilt confidence before any build: anonymous round-trip PASS, CORS-origin handshake PASS, authenticated chat round-trip PASS, garbage-token rejection PASS, two-browser end-to-end PASS. **Schema (migration 20261211120000, §9.4b):** `global_chat_messages` + `zone_chat_messages` (per-channel tables, shared column set: uuid user FK, body 280, flag trio, created_at), `user_blocks` (unique pair + optional reason as admin radar), `bans` (permanent or expiring, banned_by). Two migration lessons: helpers must live inside `up(knex)` (knex not in module scope) and all FK columns to `users` must be `uuid` (id is uuid; integer FKs fail at migrate time). **Chat backend:** `socketAuth.js` (io.use JWT handshake middleware w/ ban rejection + identity attach + registry; try/catch lesson: an async middleware that throws hangs the handshake silently — wrap everything), `chatHandler.js` (chat:send → validate → persist → broadcast; server timestamps = source of truth), `registry.js` (userId → sockets Map; kickUser for live ban enforcement), old echo/anonymous code deleted. **REST:** `/chat/messages` history (camelCase aliases for client-shape consistency — snake_case/camelCase mismatch caused two debug cycles), `/chat/messages/:id/flag` (any player), `/blocks` CRUD (idempotent upsert block with optional reason), `/admin/bans` (requireAdmin via ADMIN_UUIDS env — no schema change to users yet). **Ban enforcement is three-layered:** requireAuth ban check (403), handshake ban check, live socket kick on ban insert; client singleton detects server disconnects → clears token → /login. **Retention:** 90-day daily sweeper, flagged rows exempt (moderation evidence survives). **Client:** `socket.js` singleton (token re-read per connect, ban-kick handling, VITE_SOCKET_URL for prod; sockets connect direct to :3000, NOT through the Vite proxy — HTTP-only proxy kept simple); `ChatDrawer` (tabs Global/[Zone disabled]/[Whispers disabled], history on open, live messages, Enter-to-submit, 280 cap, autoscroll); author-name colors (red = you via `msg.userId === user.id`, toxic green = others — required the userId alias fix + sx-based color since slotProps.color rejects theme paths); per-message "..." menu: Flag + Block-with-reason Dialog; `blocksSlice` (fetch/block/unblock thunks, client-side filtering of blocked users' messages); Header redesigned (hamburger REMOVED — AccountCircle menu with WORKING logout dispatching slice logout + navigate; ChatBubble icon opens drawer). **Routing locked: `/` IS the game** — HomeView renamed `GameView` (git mv), wrapped in `RequireAuth` (fetchMe proof-of-life; no-token → Navigate /login); undeadworld.io decision recorded in header. **MUI lessons:** `ChatBubbleOutline` doesn't exist in this MUI version (suffixed variants only — icon resolution failures are greppable ground truth); Drawer `PaperProps` deprecated → `slotProps.paper`. **M6 scope pulled forward:** chat persistence/auth/moderation shipped in M1; M6 now extends channels (zone chat, whispers, crew chat). Loose ends logged (§12): ADMIN_UUIDS doc line in .env.example, `_uw_probe_tmp` sweep, chat route tests + CI design decision. Remaining M1: **CI only**.
 
 - **0.15** — **M1 complete: CI ships on both repos — all twelve M1 cells green.** Client CI: GitHub Actions (checkout@v5, setup-node@v5, Node 26, npm ci, lint + build; badge in README). API CI: same base plus a `postgres:16` service container with runner-local creds (uw_test/uw_test_password/undead_world_test, pg_isready health-cmd) — **decision: service container OVER Neon test branch** (hermetic, zero secrets in CI; verified knexfile.mjs reads `process.env.DATABASE_URL` directly, so CI env vars work unmodified). Pipeline runs an explicit `npx knex migrate:latest --knexfile knexfile.mjs` step (migration chain from scratch — catches broken chains) before `npm test` (10 tests green). **Lint fixes surfaced by the first CI run:** malformed eslint-disable comment in RequireAuth.jsx (text after the rule name on the same line parses as another rule → "definition not found") — moved to eslint-disable-next-line, then deleted outright; unused `isAuthenticated` destructure removed from App.jsx; missing hook deps added (App.jsx + RequireAuth.jsx `[dispatch, user]`; ChatDrawer.jsx `[open, dispatch]`). **Housekeeping:** actions bumped v4→v5 both workflows (Node 20 deprecation warnings); `ADMIN_UUIDS` documented in API `.env.example`; client `.env.example` added documenting `VITE_SOCKET_URL` (defaults http://localhost:3000); CI badges in both READMEs; `_uw_probe_tmp` deleted from Neon; standing two-browser test pair designated (RecklessOne + Atreyu — deliberately normal accounts, not `__uw_`). §9.6 lessons added: CI service-container pattern (`npm ci`, pinned Node major), eslint-disable syntax gotcha, standing-test-duo convention, delivery-tool outage → pivot after first failure. §12 closes the CI-design-decision and v0.14 loose ends. **Next: M2 begins (zones table + seeds, event roller, loot, inventory, leveling).**
+
+- **0.16** — **Paths & Walk Engine design cut (reconstructed).** *The v0.16 session froze mid-cut; this revision was rebuilt from the frozen session's surviving closing summary, the committed v0.15 baseline, and tier-1 repo evidence (API commits 544cf99 + 06de2e1: content/cards/ restructure into world/buildings/caves/combat/terminal; 9 live canonical cards; 17 reserved placeholder files). Tuning numbers lost in the freeze are re-marked [OPEN — tuning pass] throughout — none were re-invented as locked values.* §2 loop rewritten around walks: every activity (Salvage Trip / Hunt-Gather / quest travel) is a hidden card path generated and resolved by the walk engine, costing energy + thirst per card, ending at a destination payoff. §3.5 → **v2**: zones gain Protected/Hostile classes + theme manifests; the four-chance weighted-single-roll model is formally superseded by deck composition + biome-band rarity (wilds/rural/suburban/urban; empty string = excluded). NEW §3.6 **card content model**: directory tree = decks, card anatomy, two-stage eligibility/selection, no-repeat draws, all 9 canonical cards cited, content pipeline + validation rules (incl. the item/type grant-key wart and the never-say-cards player-language rule). NEW §3.7 **walk engine**: path generation, hidden paths, per-card energy+thirst costs, abort/extraction economics, thirst soft-cap model, dual health/energy gate, 0-HP maimed flow (no death), bleed/arm/leg/armor injuries + medical treatment, walk_states persistence + resume, visited-dead rule. NEW §3.8 **interiors**: templates + entrance-card pins, residential vs commercial deck composition, building-linear vs cave-branching structure, unified resume/visited-dead. §4.2: soft caps removed; level-scaling doctrine in (every zone relevant for every player). §5 → **combat v2**: deterministic STR−DEF damage with miss chance, power attacks, equipped-item heals, injuries, no-death/maimed flow; v1 specials (Spitter et al.) superseded pending family stat blocks. §6: inventory ~2k / vault ~20k accessible in all Protected zones, stacking rules, water + medical crafting, market collect-at-market. §7: Interact modal + proximity actions, friend-point economy (caps, decay floor, two-ledger average, dividends — glosses provisional), social points → cosmetics only, reactions concept. §9: walk engine designated THE pure game-logic module; planned tables extended (walk_states, cards/templates mirror question, friend ledgers, zone-presence registry). §11/§12: M2 queue re-scoped to v2; XP award model logged as the HIGH-PRIORITY head of the open-questions board; deferred specs enumerated. Appendix A gains walk/path/card/biome/terminal/class/friend-points/maimed terms + the never-say-cards note.
