@@ -1,6 +1,6 @@
 # Game Design Document — *Undead World*
 
-**Version:** 0.18
+**Version:** 0.20
 **Genre:** Text-based MMORPG (browser, PVE/PVP hybrid, progression-driven)
 **Inspiration:** SimpleMMO
 **Tech Stack:** JavaScript — Node.js + Express backend, React frontend
